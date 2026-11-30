@@ -83,6 +83,11 @@ const ATA_CMD_READ_DMA = 0xC8;
 const ATA_CMD_READ_DMA_EXT = 0x25;
 const ATA_CMD_WRITE_DMA = 0xCA;
 const ATA_CMD_WRITE_DMA_EXT = 0x35;
+// The PIO commands move their data through the same memory regions as the DMA commands
+const ATA_CMD_READ_SECTORS = 0x20;
+const ATA_CMD_READ_SECTORS_EXT = 0x24;
+const ATA_CMD_WRITE_SECTORS = 0x30;
+const ATA_CMD_WRITE_SECTORS_EXT = 0x34;
 const ATA_CMD_FLUSH_CACHE = 0xE7;
 const ATA_CMD_FLUSH_CACHE_EXT = 0xEA;
 const ATA_CMD_IDENTIFY = 0xEC;
@@ -378,7 +383,8 @@ AHCIPort.prototype.run_next_command = function()
     }
 
     const command = fis[2];
-    const is_ext = command === ATA_CMD_READ_DMA_EXT || command === ATA_CMD_WRITE_DMA_EXT;
+    const is_ext = command === ATA_CMD_READ_DMA_EXT || command === ATA_CMD_WRITE_DMA_EXT ||
+        command === ATA_CMD_READ_SECTORS_EXT || command === ATA_CMD_WRITE_SECTORS_EXT;
     const lba = is_ext ?
         fis[4] + fis[5] * 0x100 + fis[6] * 0x10000 + fis[8] * 0x1000000 + fis[9] * 0x100000000 :
         fis[4] | fis[5] << 8 | fis[6] << 16 | (fis[7] & 0xF) << 24;
@@ -404,10 +410,15 @@ AHCIPort.prototype.run_next_command = function()
 
         case ATA_CMD_READ_DMA:
         case ATA_CMD_READ_DMA_EXT:
+        case ATA_CMD_READ_SECTORS:
+        case ATA_CMD_READ_SECTORS_EXT:
         case ATA_CMD_WRITE_DMA:
         case ATA_CMD_WRITE_DMA_EXT:
+        case ATA_CMD_WRITE_SECTORS:
+        case ATA_CMD_WRITE_SECTORS_EXT:
         {
-            const is_write = command === ATA_CMD_WRITE_DMA || command === ATA_CMD_WRITE_DMA_EXT;
+            const is_write = command === ATA_CMD_WRITE_DMA || command === ATA_CMD_WRITE_DMA_EXT ||
+                command === ATA_CMD_WRITE_SECTORS || command === ATA_CMD_WRITE_SECTORS_EXT;
             const regions = this.prdt_entries(table_addr, prdt_length);
             const byte_count = count * SECTOR_SIZE;
 
