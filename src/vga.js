@@ -53,6 +53,19 @@ const VGA_HOST_MEMORY_SPACE_SIZE = Uint32Array.from([
 ]);
 
 /**
+ * The pixels of the screen, as a view of wasm memory. Where there is no ImageData (a host
+ * without a canvas, with its own screen adapter), an object with the same fields.
+ *
+ * @param {Uint8ClampedArray} data
+ * @param {number} width
+ * @param {number} height
+ */
+function create_image_data(data, width, height)
+{
+    return typeof ImageData !== "undefined" ? new ImageData(data, width, height) : { data, width, height };
+}
+
+/**
  * @constructor
  * @param {CPU} cpu
  * @param {BusConnector} bus
@@ -1181,20 +1194,13 @@ VGAScreen.prototype.set_size_graphical = function(width, height, virtual_width, 
         this.virtual_height = virtual_height;
         this.screen_bpp = bpp;
 
-        if(typeof ImageData !== "undefined")
-        {
-            const size = virtual_width * virtual_height;
-            const offset = this.cpu.svga_allocate_dest_buffer(size) >>> 0;
+        const size = virtual_width * virtual_height;
+        const offset = this.cpu.svga_allocate_dest_buffer(size) >>> 0;
 
-            this.dest_buffet_offset = offset;
-            this.image_data = new ImageData(new Uint8ClampedArray(this.cpu.wasm_memory.buffer, offset, 4 * size), virtual_width, virtual_height);
+        this.dest_buffet_offset = offset;
+        this.image_data = create_image_data(new Uint8ClampedArray(this.cpu.wasm_memory.buffer, offset, 4 * size), virtual_width, virtual_height);
 
-            this.cpu.svga_mark_dirty();
-        }
-        else
-        {
-            // TODO: nodejs
-        }
+        this.cpu.svga_mark_dirty();
 
         this.screen.set_size_graphical(width, height, virtual_width, virtual_height);
         this.bus.send("screen-set-size", [width, height, bpp]);
@@ -2532,7 +2538,7 @@ VGAScreen.prototype.screen_fill_buffer = function()
     {
         // wasm memory resized
         const buffer = new Uint8ClampedArray(this.cpu.wasm_memory.buffer, this.dest_buffet_offset, 4 * this.virtual_width * this.virtual_height);
-        this.image_data = new ImageData(buffer, this.virtual_width, this.virtual_height);
+        this.image_data = create_image_data(buffer, this.virtual_width, this.virtual_height);
         this.update_layers();
     }
 

@@ -6590,6 +6590,9 @@ var VGA_BANK_SIZE = 64 * 1024, MAX_XRES = 2560, MAX_YRES = 1600, MAX_BPP = 32, V
   32768
   // 32K
 ]);
+function create_image_data(data, width, height) {
+  return typeof ImageData < "u" ? new ImageData(data, width, height) : { data, width, height };
+}
 function VGAScreen(cpu, bus, screen, vga_memory_size) {
   this.cpu = cpu, this.bus = bus, this.screen = screen, this.vga_memory_size = vga_memory_size, this.cursor_address = 0, this.cursor_scanline_start = 14, this.cursor_scanline_end = 15, this.max_cols = 80, this.max_rows = 25, this.screen_width = 0, this.screen_height = 0, this.virtual_width = 0, this.virtual_height = 0, this.screen_bpp = 0, this.layers = [], this.start_address = 0, this.start_address_latched = 0, this.crtc = new Uint8Array(25), this.crtc_mode = 0, this.horizontal_display_enable_end = 0, this.horizontal_blank_start = 0, this.vertical_display_enable_end = 0, this.vertical_blank_start = 0, this.underline_location_register = 0, this.preset_row_scan = 0, this.offset_register = 0, this.line_compare = 0, this.graphical_mode = !1, this.vga256_palette = new Int32Array(256), this.latch_dword = 0, this.svga_version = 45253, this.svga_width = 0, this.svga_height = 0, this.svga_enabled = !1, this.svga_bpp = 32, this.svga_bank_offset = 0, this.svga_offset = 0, this.svga_offset_x = 0, this.svga_offset_y = 0, this.vga_memory_size === void 0 || this.vga_memory_size < VGA_MIN_MEMORY_SIZE ? this.vga_memory_size = VGA_MIN_MEMORY_SIZE : this.vga_memory_size > VGA_MAX_MEMORY_SIZE ? this.vga_memory_size = VGA_MAX_MEMORY_SIZE : this.vga_memory_size = round_up_to_next_power_of_2(this.vga_memory_size), "" + this.vga_memory_size, 256;
   let pci_revision = 0;
@@ -6876,11 +6879,9 @@ VGAScreen.prototype.set_size_text = function(cols_count, rows_count) {
 };
 VGAScreen.prototype.set_size_graphical = function(width, height, virtual_width, virtual_height, bpp) {
   if (this.graphical_mode, virtual_width = Math.max(virtual_width, 1), virtual_height = Math.max(virtual_height, 1), this.screen_width !== width || this.screen_height !== height || this.virtual_width !== virtual_width || this.virtual_height !== virtual_height || this.screen_bpp !== bpp) {
-    if (this.screen_width = width, this.screen_height = height, this.virtual_width = virtual_width, this.virtual_height = virtual_height, this.screen_bpp = bpp, typeof ImageData < "u") {
-      let size = virtual_width * virtual_height, offset = this.cpu.svga_allocate_dest_buffer(size) >>> 0;
-      this.dest_buffet_offset = offset, this.image_data = new ImageData(new Uint8ClampedArray(this.cpu.wasm_memory.buffer, offset, 4 * size), virtual_width, virtual_height), this.cpu.svga_mark_dirty();
-    }
-    this.screen.set_size_graphical(width, height, virtual_width, virtual_height), this.bus.send("screen-set-size", [width, height, bpp]);
+    this.screen_width = width, this.screen_height = height, this.virtual_width = virtual_width, this.virtual_height = virtual_height, this.screen_bpp = bpp;
+    let size = virtual_width * virtual_height, offset = this.cpu.svga_allocate_dest_buffer(size) >>> 0;
+    this.dest_buffet_offset = offset, this.image_data = create_image_data(new Uint8ClampedArray(this.cpu.wasm_memory.buffer, offset, 4 * size), virtual_width, virtual_height), this.cpu.svga_mark_dirty(), this.screen.set_size_graphical(width, height, virtual_width, virtual_height), this.bus.send("screen-set-size", [width, height, bpp]);
   }
 };
 VGAScreen.prototype.update_vga_size = function() {
@@ -7432,7 +7433,7 @@ VGAScreen.prototype.screen_fill_buffer = function() {
   }
   if (this.image_data.data.buffer !== this.cpu.wasm_memory.buffer) {
     let buffer = new Uint8ClampedArray(this.cpu.wasm_memory.buffer, this.dest_buffet_offset, 4 * this.virtual_width * this.virtual_height);
-    this.image_data = new ImageData(buffer, this.virtual_width, this.virtual_height), this.update_layers();
+    this.image_data = create_image_data(buffer, this.virtual_width, this.virtual_height), this.update_layers();
   }
   if (this.svga_enabled) {
     let min_y = 0, max_y = this.svga_height;
