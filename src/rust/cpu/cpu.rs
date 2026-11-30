@@ -4755,12 +4755,11 @@ pub unsafe fn count_work(instructions: u32) {
     *instruction_counter = (*instruction_counter).wrapping_add(instructions)
 }
 
-/// A call into a device costs about as much as this many instructions
+/// A call into a device in JavaScript costs about as much as this many instructions
 pub const DEVICE_ACCESS_WORK: u32 = 16;
 
 pub fn io_port_read8(port: i32) -> i32 {
     unsafe {
-        count_work(DEVICE_ACCESS_WORK);
         match port {
             0x20 => pic::port20_read() as i32,
             0x21 => pic::port21_read() as i32,
@@ -4768,7 +4767,10 @@ pub fn io_port_read8(port: i32) -> i32 {
             0xA1 => pic::portA1_read() as i32,
             0x4D0 => pic::port4D0_read() as i32,
             0x4D1 => pic::port4D1_read() as i32,
-            _ => js::io_port_read8(port),
+            _ => {
+                count_work(DEVICE_ACCESS_WORK);
+                js::io_port_read8(port)
+            },
         }
     }
 }
@@ -4787,7 +4789,6 @@ pub fn io_port_read32(port: i32) -> i32 {
 
 pub fn io_port_write8(port: i32, value: i32) {
     unsafe {
-        count_work(DEVICE_ACCESS_WORK);
         match port {
             0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1 => {
                 match port {
@@ -4801,7 +4802,10 @@ pub fn io_port_write8(port: i32, value: i32) {
                 };
                 handle_irqs()
             },
-            _ => js::io_port_write8(port, value),
+            _ => {
+                count_work(DEVICE_ACCESS_WORK);
+                js::io_port_write8(port, value)
+            },
         }
     }
 }
