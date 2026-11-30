@@ -84,6 +84,11 @@ const SLOT_STALE: u8 = 1 << 3;
 /// content where they are.
 const WRITES_PER_SYNC: u32 = 16;
 
+/// What it costs the host to load an extent from the store and to store one,
+/// in instructions (see cpu::count_work): about 0.2 and 0.4 ms.
+const LOAD_WORK: u32 = 2000;
+const STORE_WORK: u32 = 4000;
+
 const NOT_RESIDENT: u16 = 0;
 
 /// Slot index plus one for every extent, or `NOT_RESIDENT`.
@@ -249,6 +254,7 @@ unsafe fn fault(extent: u32) -> Option<u32> {
     FREE_SLOTS -= 1;
     let host = memory::mem8 as u32 + (slot << EXTENT_SHIFT);
     if is_stored(extent) && ext::ram_load(extent, host) != 0 {
+        cpu::count_work(LOAD_WORK);
         STATS.loads += 1;
     }
     else {
@@ -339,6 +345,7 @@ unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
                 continue;
             }
             ext::ram_store(extent, memory::mem8 as u32 + (slot << EXTENT_SHIFT));
+            cpu::count_work(STORE_WORK);
             set_stored(extent);
             WRITES_SINCE_SYNC += 1;
             STATS.evictions_written += 1;
