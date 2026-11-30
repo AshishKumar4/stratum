@@ -3417,18 +3417,18 @@ pub unsafe fn main_loop() -> f64 {
     idle_time
 }
 
-/// How many instructions a call of main_loop runs. 0: as many as fit in TIME_PER_FRAME. A host
-/// that cannot read a clock while the cpu runs sets this (see count_work)
-static mut MAIN_LOOP_INSTRUCTIONS: u32 = 0;
+/// How much work a call of main_loop does. 0: as much as fits in TIME_PER_FRAME. A host that
+/// cannot read a clock while the cpu runs sets this (see count_work)
+static mut MAIN_LOOP_WORK: u32 = 0;
 
 #[no_mangle]
-pub unsafe fn set_main_loop_instructions(instructions: u32) { MAIN_LOOP_INSTRUCTIONS = instructions }
+pub unsafe fn set_main_loop_work(work: u32) { MAIN_LOOP_WORK = work }
 
 unsafe fn run_main_loop() -> f64 {
     profiler::stat_increment(stat::MAIN_LOOP);
 
     let start = js::microtick();
-    let start_instruction_counter = *instruction_counter;
+    let start_work = work();
     let multiple_cpus = smp::cpu_count() > 1;
 
     if *in_hlt {
@@ -3448,12 +3448,12 @@ unsafe fn run_main_loop() -> f64 {
     }
 
     loop {
-        let executed = (*instruction_counter).wrapping_sub(start_instruction_counter);
-        if MAIN_LOOP_INSTRUCTIONS == 0 {
+        let done = work().wrapping_sub(start_work);
+        if MAIN_LOOP_WORK == 0 {
             do_many_cycles(LOOP_COUNTER as u32);
         }
-        else if executed < MAIN_LOOP_INSTRUCTIONS {
-            do_many_cycles(u32::min(LOOP_COUNTER as u32, MAIN_LOOP_INSTRUCTIONS - executed));
+        else if done < MAIN_LOOP_WORK {
+            do_many_cycles(u32::min(LOOP_COUNTER as u32, MAIN_LOOP_WORK - done));
         }
         else {
             break;
@@ -3472,11 +3472,14 @@ unsafe fn run_main_loop() -> f64 {
                 return t;
             }
         }
-        else if *in_hlt {
-            return t;
+        else {
+            smp::deliver_pending_nmi();
+            if *in_hlt {
+                return t;
+            }
         }
 
-        if MAIN_LOOP_INSTRUCTIONS == 0 && now - start > TIME_PER_FRAME {
+        if MAIN_LOOP_WORK == 0 && now - start > TIME_PER_FRAME {
             break;
         }
     }
@@ -3484,10 +3487,10 @@ unsafe fn run_main_loop() -> f64 {
     return 0.0;
 }
 
-unsafe fn do_many_cycles(instructions: u32) {
+unsafe fn do_many_cycles(limit: u32) {
     profiler::stat_increment(stat::DO_MANY_CYCLES);
-    let initial_instruction_counter = *instruction_counter;
-    while (*instruction_counter).wrapping_sub(initial_instruction_counter) < instructions
+    let start_work = work();
+    while work().wrapping_sub(start_work) < limit
         && !*in_hlt
         && !ram::host_sync_needed()
     {
@@ -4748,12 +4751,19 @@ unsafe fn device_lower_irq(i: u8) {
     handle_irqs()
 }
 
-/// A host that cannot read a clock while the cpu runs derives time from the instruction counter
-/// (options.microtick). Work that is one instruction but takes as long as many counts as many.
+/// A host that cannot read a clock while the cpu runs derives time from the work that the cpu
+/// did (options.microtick): the instructions that it executed, plus this. Work that is one
+/// instruction but takes as long as many counts as many.
+static mut EXTRA_WORK: u32 = 0;
+
 #[inline]
-pub unsafe fn count_work(instructions: u32) {
-    *instruction_counter = (*instruction_counter).wrapping_add(instructions)
-}
+pub unsafe fn count_work(instructions: u32) { EXTRA_WORK = EXTRA_WORK.wrapping_add(instructions) }
+
+#[inline]
+unsafe fn work() -> u32 { (*instruction_counter).wrapping_add(EXTRA_WORK) }
+
+#[no_mangle]
+pub unsafe fn get_extra_work_ptr() -> u32 { &raw mut EXTRA_WORK as u32 }
 
 /// A call into a device in JavaScript costs about as much as this many instructions
 pub const DEVICE_ACCESS_WORK: u32 = 16;

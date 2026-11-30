@@ -395,7 +395,7 @@ CPU.prototype.ram_save_changed = function(store, max_extents)
 {
     for(let saved = 0; saved < max_extents;)
     {
-        const count = this.ram_take_dirty();
+        const count = this.ram_take_dirty(max_extents - saved);
         if(count === 0)
         {
             return true;
@@ -647,8 +647,10 @@ CPU.prototype.wasm_patch = function()
     this.ram_stats = get_import("ram_stats");
     // A host with a memory store calls this when the store has made durable what it was given
     this.ram_writes_synced = get_import("ram_writes_synced");
-    // A host that schedules the cpu itself (options.yield) limits each run of it with this
-    this.set_main_loop_instructions = get_import("set_main_loop_instructions");
+    // A host that schedules the cpu itself (options.yield) limits each run of it with this,
+    // in instructions plus the extra work that some of them are (see count_work in cpu.rs)
+    this.set_main_loop_work = get_import("set_main_loop_work");
+    this.get_extra_work_ptr = get_import("get_extra_work_ptr");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");
@@ -888,6 +890,11 @@ CPU.prototype.get_state_smp = function()
 CPU.prototype.set_state_smp = function(state)
 {
     const APIC_STRUCT_SIZE = 4 * 46; // keep in sync with apic.rs
+    const cpu_count = new DataView(state[0].buffer, state[0].byteOffset).getUint32(0, true);
+    if(cpu_count !== this.cpu_count)
+    {
+        throw new Error("Cpu count mismatch. we=" + this.cpu_count + " state=" + cpu_count);
+    }
     new Uint8Array(this.wasm_memory.buffer, this.smp_state_addr(), this.smp_state_size()).set(state[0]);
     new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr() + APIC_STRUCT_SIZE, state[1].length).set(state[1]);
 };
@@ -1014,7 +1021,14 @@ CPU.prototype.set_state = function(state)
     this.devices.parallel0 && state[90] && this.devices.parallel0.set_state(state[90]);
     this.devices.parallel1 && state[91] && this.devices.parallel1.set_state(state[91]);
     this.devices.ahci && state[94] && this.devices.ahci.set_state(state[94]);
-    state[95] && this.set_state_smp(state[95]);
+    if(state[95])
+    {
+        this.set_state_smp(state[95]);
+    }
+    else if(this.cpu_count > 1)
+    {
+        throw new Error("Cpu count mismatch. we=" + this.cpu_count + " state=1");
+    }
 
     this.fw_value = state[62];
 

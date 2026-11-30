@@ -576,22 +576,38 @@ pub fn route(
     destination: u8,
     destination_mode: u8,
 ) {
-    for cpu in 0..smp::cpu_count() {
-        let apic = &apics.0[cpu];
-        let is_destination = if destination_mode == 0 {
+    let is_destination = |apic: &Apic| {
+        if destination_mode == 0 {
             destination == 0xFF || destination == (apic.apic_id >> 24) as u8
         }
         else {
             destination & (apic.local_destination >> 24) as u8 != 0
-        };
-        if is_destination {
+        }
+    };
+
+    if mode == IOAPIC_DELIVERY_LOWEST_PRIORITY {
+        // One of the destinations takes it: the one that is busy with the least
+        let lowest = (0..smp::cpu_count())
+            .filter(|&cpu| is_destination(&apics.0[cpu]))
+            .min_by_key(|&cpu| processor_priority(&apics.0[cpu]));
+        if let Some(cpu) = lowest {
+            deliver(apics, cpu, vector, IOAPIC_DELIVERY_FIXED, is_level);
+        }
+        return;
+    }
+
+    for cpu in 0..smp::cpu_count() {
+        if is_destination(&apics.0[cpu]) {
             deliver(apics, cpu, vector, mode, is_level);
-            if mode == IOAPIC_DELIVERY_LOWEST_PRIORITY {
-                // any one of the destinations may take it
-                return;
-            }
         }
     }
+}
+
+/// The class of the most important thing that a cpu is doing: of its task priority and of
+/// the interrupt that it is handling
+fn processor_priority(apic: &Apic) -> u32 {
+    let in_service = register_get_highest_bit(&apic.isr).map_or(0, |vector| vector as u32);
+    u32::max(apic.tpr, in_service) & 0xF0
 }
 
 fn deliver(apics: &mut Apics, cpu: usize, vector: u8, mode: u8, is_level: bool) {
@@ -600,6 +616,8 @@ fn deliver(apics: &mut Apics, cpu: usize, vector: u8, mode: u8, is_level: bool) 
     }
 
     if mode == IOAPIC_DELIVERY_INIT {
+        // INIT resets the local APIC, except for its id
+        apics.0[cpu] = Apic { apic_id: apics.0[cpu].apic_id, ..INITIAL_APIC };
         smp::post_init(cpu);
         return;
     }

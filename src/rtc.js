@@ -69,7 +69,11 @@ export function RTC(cpu)
     this.cmos_data = new Uint8Array(128);
 
     // used for cmos entries
-    this.rtc_time = Date.now();
+    // The wall clock, as a fixed distance from the clock of the emulated hardware: that one
+    // also moves where the host has no clock of its own that does (options.microtick)
+    this.wall_clock_offset = Date.now() - v86.microtick();
+
+    this.rtc_time = this.now();
     this.last_update = this.rtc_time;
 
     // used for periodic interrupt
@@ -103,6 +107,12 @@ export function RTC(cpu)
     cpu.io.register_write(0x71, this, this.cmos_port_write);
     cpu.io.register_read(0x71, this, this.cmos_port_read);
 }
+
+/** The time of day in milliseconds since 1970 */
+RTC.prototype.now = function()
+{
+    return this.wall_clock_offset + v86.microtick();
+};
 
 RTC.prototype.get_state = function()
 {
@@ -148,7 +158,7 @@ RTC.prototype.set_state = function(state)
 
 RTC.prototype.timer = function(time, legacy_mode)
 {
-    time = Date.now(); // XXX
+    time = this.now();
     this.rtc_time += time - this.last_update;
     this.last_update = time;
 
@@ -352,12 +362,12 @@ RTC.prototype.cmos_port_write = function(data_byte)
             }
             if(this.cmos_b & 0x40)
             {
-                this.next_interrupt = Date.now();
+                this.next_interrupt = this.now();
             }
 
             if(this.cmos_b & 0x20)
             {
-                const now = new Date();
+                const now = new Date(this.now());
 
                 const seconds = this.decode_time(this.cmos_data[CMOS_RTC_SECONDS_ALARM]);
                 const minutes = this.decode_time(this.cmos_data[CMOS_RTC_MINUTES_ALARM]);
@@ -379,7 +389,7 @@ RTC.prototype.cmos_port_write = function(data_byte)
             if(this.cmos_b & 0x10)
             {
                 dbg_log("update interrupt", LOG_RTC);
-                this.update_interrupt_time = Date.now();
+                this.update_interrupt_time = this.now();
             }
 
             dbg_log("cmos b=" + h(this.cmos_b, 2), LOG_RTC);

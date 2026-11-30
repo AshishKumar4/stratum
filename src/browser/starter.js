@@ -219,12 +219,29 @@ export function V86(options)
                 emulator.yield = (t, tick) => options.yield(t, () => emulator.yield_callback(tick));
             }
 
-            this.continue_init(emulator, options);
-        });
+            if(!options.yield)
+            {
+                // A host that schedules the emulator decides for itself what a guest that
+                // switches itself off means
+                this.bus.register("acpi-power-off", () => this.stop(), this);
+            }
+
+            return this.continue_init(emulator, options);
+        })
+        .catch(error => this.load_failed(error));
 
     this.zstd_worker = null;
     this.zstd_worker_request_id = 0;
 }
+
+/**
+ * The emulator could not be set up, for example because an image is not what its option says.
+ * A host learns it from the event "emulator-load-failed" and gets no "emulator-loaded".
+ */
+V86.prototype.load_failed = function(error)
+{
+    this.emulator_bus.send("emulator-load-failed", error);
+};
 
 V86.prototype.continue_init = async function(emulator, options)
 {
@@ -597,7 +614,7 @@ V86.prototype.continue_init = async function(emulator, options)
     {
         if(index === total)
         {
-            setTimeout(done.bind(this), 0);
+            setTimeout(() => done.call(this).catch(error => this.load_failed(error)), 0);
             return;
         }
 

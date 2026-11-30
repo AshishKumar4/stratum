@@ -30,7 +30,8 @@ export function IO(cpu)
 
     var memory_size = cpu.guest_memory_size;
 
-    for(var i = 0; (i << MMAP_BLOCK_BITS) < memory_size; i++)
+    // not a shift: memory of 2 GB or more does not fit a signed 32-bit number
+    for(var i = 0; i < memory_size / MMAP_BLOCK_SIZE; i++)
     {
         // avoid sparse arrays
         cpu.memory_map_read8[i] = cpu.memory_map_write8[i] = undefined;

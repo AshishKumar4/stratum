@@ -11,7 +11,9 @@
 //! another one takes over.
 //!
 //! A cpu other than the first starts in wait-for-startup: it executes nothing
-//! until another cpu sends it a startup IPI.
+//! until another cpu sends it a startup IPI. Its registers are those after
+//! reset, halted and with interrupts off, so that nothing but the startup runs
+//! it.
 
 use crate::cpu::cpu::{self, FLAG_INTERRUPT};
 use crate::cpu::global_pointers::*;
@@ -81,10 +83,20 @@ pub unsafe fn smp_init(cpu_count: u32) {
         STATE_SIZE,
     );
     for cpu in 1..cpu_count as usize {
-        SMP.states[cpu] = SMP.reset_state;
-        SMP.waiting_for_startup[cpu] = 1;
+        park(cpu);
     }
     apic::init(cpu_count as usize);
+}
+
+/// Put a cpu that does not execute into wait-for-startup.
+unsafe fn park(cpu: usize) {
+    SMP.states[cpu] = SMP.reset_state;
+    let state: *mut u8 = (&raw mut SMP.states[cpu].0).cast();
+    state.add(in_hlt as usize - STATE_START).cast::<bool>().write(true);
+    SMP.waiting_for_startup[cpu] = 1;
+    SMP.pending_init[cpu] = 0;
+    SMP.pending_nmi[cpu] = 0;
+    SMP.pending_startup[cpu] = NO_STARTUP;
 }
 
 /// INIT IPI: the cpu is reset and waits for a startup IPI
@@ -95,7 +107,7 @@ pub fn post_init(cpu: usize) {
             SMP.pending_init[cpu] = 1;
         }
         else {
-            reset(cpu);
+            park(cpu);
         }
     }
 }
@@ -111,14 +123,6 @@ pub fn post_startup(cpu: usize, vector: u8) {
 
 pub fn post_nmi(cpu: usize) {
     unsafe { SMP.pending_nmi[cpu] = 1 }
-}
-
-unsafe fn reset(cpu: usize) {
-    SMP.states[cpu] = SMP.reset_state;
-    SMP.waiting_for_startup[cpu] = 1;
-    SMP.pending_init[cpu] = 0;
-    SMP.pending_nmi[cpu] = 0;
-    SMP.pending_startup[cpu] = NO_STARTUP;
 }
 
 unsafe fn saved<T: Copy>(cpu: usize, register: *mut T) -> T {
@@ -157,9 +161,9 @@ pub unsafe fn schedule() -> bool {
     if SMP.pending_init[current()] != 0 {
         let cpu = current();
         let startup = SMP.pending_startup[cpu];
-        reset(cpu);
+        park(cpu);
         SMP.pending_startup[cpu] = startup;
-        load(&raw const SMP.reset_state);
+        load(&raw const SMP.states[cpu]);
     }
 
     let count = cpu_count();
@@ -212,6 +216,17 @@ unsafe fn load(state: *const CpuState) {
     fpu::set_control_word(*fpu_control_word);
 }
 
+/// With one cpu there is nothing to schedule, but an NMI that it sent itself is delivered here.
+pub unsafe fn deliver_pending_nmi() {
+    let cpu = current();
+    if SMP.pending_nmi[cpu] != 0 {
+        SMP.pending_nmi[cpu] = 0;
+        *in_hlt = false;
+        *previous_ip = *instruction_pointer;
+        cpu::call_interrupt_vector(cpu::CPU_EXCEPTION_NMI, false, None);
+    }
+}
+
 unsafe fn take_pending_events(cpu: usize) {
     let startup = SMP.pending_startup[cpu];
     if startup != NO_STARTUP {
@@ -223,12 +238,6 @@ unsafe fn take_pending_events(cpu: usize) {
         cpu::update_state_flags();
     }
 
-    if SMP.pending_nmi[cpu] != 0 {
-        SMP.pending_nmi[cpu] = 0;
-        *in_hlt = false;
-        *previous_ip = *instruction_pointer;
-        cpu::call_interrupt_vector(cpu::CPU_EXCEPTION_NMI, false, None);
-    }
-
+    deliver_pending_nmi();
     cpu::handle_irqs();
 }

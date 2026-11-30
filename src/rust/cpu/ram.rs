@@ -68,6 +68,9 @@ const VGA_END_EXTENT: u32 = 0xC0000 >> EXTENT_SHIFT;
 
 /// Free slots kept back for interrupt delivery and device access.
 const RESERVE: u32 = 32;
+/// How many slots those free at once when the reserve is used up. Each may be
+/// a write to the store that the host cannot make durable before they return.
+const COMMITTED_REFILL: u32 = 8;
 /// The safe point refills the free list up to this many slots above the reserve.
 const REFILL: u32 = 64;
 
@@ -140,7 +143,7 @@ static mut STATS: Stats = Stats {
 pub unsafe fn ram_init(logical_extents: u32, pool_slots: u32) {
     assert!(pool_slots <= logical_extents, "RAM pool larger than guest RAM");
     assert!(logical_extents as usize <= MAX_EXTENTS);
-    assert!(pool_slots > PINNED_EXTENTS);
+    assert!(pool_slots >= PINNED_EXTENTS);
     assert!(*memory_size == pool_slots << EXTENT_SHIFT);
 
     LOGICAL_EXTENTS = logical_extents;
@@ -269,7 +272,7 @@ unsafe fn allocate_slot(extent: u32) -> Option<u32> {
             return None;
         }
     }
-    else if FREE_SLOTS == 0 && evict(REFILL, false, false) == 0 {
+    else if FREE_SLOTS == 0 && evict(COMMITTED_REFILL, false, false) == 0 {
         panic!("guest RAM pool exhausted inside one instruction");
     }
 
@@ -422,7 +425,22 @@ pub unsafe fn ram_host(gpa: u32, for_writing: bool) -> u32 {
     if !IN_MAIN_LOOP {
         safe_point();
     }
-    host_committed(gpa, for_writing)
+    let extent = gpa >> EXTENT_SHIFT;
+    if extent >= LOGICAL_EXTENTS {
+        return gpa;
+    }
+    // The address is only good until the next call, so the extent must not count as in use
+    // until the next safe point: a device that fills more memory than the pool holds, piece
+    // by piece, would find nothing left to evict. An extent that the cpu uses stays in use
+    let in_use = match EXTENT_SLOT[extent as usize] {
+        NOT_RESIDENT => false,
+        slot => SLOT_EPOCH[slot as usize - 1] == EPOCH,
+    };
+    let host = host_committed(gpa, for_writing);
+    if !in_use {
+        SLOT_EPOCH[(host >> EXTENT_SHIFT) as usize] = EPOCH.wrapping_sub(1);
+    }
+    host
 }
 
 const DIRTY_BATCH: usize = 64;
@@ -432,16 +450,17 @@ static mut DIRTY_LIST: [u32; 2 * DIRTY_BATCH] = [0; 2 * DIRTY_BATCH];
 #[no_mangle]
 pub unsafe fn ram_dirty_list() -> u32 { &raw mut DIRTY_LIST as u32 }
 
-/// Checkpoint: list up to one batch of extents with unsaved content in
-/// `ram_dirty_list` and mark them saved. Returns how many; the caller stores
-/// each and calls again until it gets zero. The TLB is flushed, so the next
-/// write to a listed extent marks it again. The first megabyte is not listed;
-/// the caller saves it with every checkpoint.
+/// Checkpoint: list up to `max` extents with unsaved content in
+/// `ram_dirty_list` (at most one batch) and mark them saved. Returns how many;
+/// the caller stores each and calls again until it gets zero. The TLB is
+/// flushed, so the next write to a listed extent marks it again. The first
+/// megabyte is not listed; the caller saves it with every checkpoint.
 #[no_mangle]
-pub unsafe fn ram_take_dirty() -> u32 {
+pub unsafe fn ram_take_dirty(max: u32) -> u32 {
+    let max = usize::min(max as usize, DIRTY_BATCH);
     let mut count = 0;
     for slot in PINNED_EXTENTS..POOL_SLOTS {
-        if count == DIRTY_BATCH {
+        if count == max {
             break;
         }
         let flags = SLOT_FLAGS[slot as usize];

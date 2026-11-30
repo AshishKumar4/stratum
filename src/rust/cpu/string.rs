@@ -58,6 +58,11 @@ enum Rep {
 // away anything known at compile time (check with `wasm-dis build/v86.wasm`)
 /// This many repetitions on the fast path take about as long as one instruction
 const REPETITIONS_PER_INSTRUCTION: u32 = 16;
+/// On the slow path, which checks every access, this many do
+const SLOW_REPETITIONS_PER_INSTRUCTION: u32 = 2;
+/// The slow path returns to the main loop after this many repetitions, so that a long
+/// repeated instruction does not keep interrupts and the host waiting
+const SLOW_REPETITIONS_PER_RUN: u32 = 0x1000;
 
 #[inline(always)]
 unsafe fn string_instruction(
@@ -392,6 +397,7 @@ unsafe fn string_instruction(
         dst += i as i32 * increment;
     }
     else {
+        let mut repetitions = 0;
         loop {
             match instruction {
                 Instruction::Ins => {
@@ -482,7 +488,14 @@ unsafe fn string_instruction(
                 Rep::None => true,
             };
 
-            if finished {
+            repetitions += 1;
+            let interrupted = !finished && repetitions == SLOW_REPETITIONS_PER_RUN;
+            if interrupted {
+                // go back to the current instruction, as a real cpu does for an interrupt
+                *instruction_pointer = *previous_ip;
+            }
+
+            if finished || interrupted {
                 match instruction {
                     Instruction::Scas | Instruction::Cmps => match size {
                         Size::B => cmp8(src_val, dst_val),
@@ -494,6 +507,7 @@ unsafe fn string_instruction(
                 break;
             }
         }
+        count_work(repetitions / SLOW_REPETITIONS_PER_INSTRUCTION);
     }
 
     match instruction {

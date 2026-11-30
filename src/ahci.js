@@ -14,6 +14,8 @@ const AHCI_MEM_SIZE = 0x20000;
 const PORT_COUNT = 4;
 const SLOT_COUNT = 32;
 const SECTOR_SIZE = 512;
+// Data moves between a disk and guest memory in pieces of this size
+const TRANSFER_PIECE_SIZE = 0x100000;
 
 // HBA registers
 const HBA_CAP = 0x00;
@@ -131,24 +133,27 @@ export function AHCIController(cpu, disks)
     ];
     this.pci_bars = [undefined, undefined, undefined, undefined, undefined, { size: AHCI_MEM_SIZE }];
 
+    // The handlers get the address as a signed number
+    const offset = addr => (addr >>> 0) - AHCI_MEM_ADDRESS;
+
     cpu.io.mmap_register(AHCI_MEM_ADDRESS, AHCI_MEM_SIZE,
-        addr => this.read32(addr & ~3) >>> 8 * (addr & 3) & 0xFF,
+        addr => this.read32(offset(addr) & ~3) >>> 8 * (addr & 3) & 0xFF,
         (addr, value) =>
         {
             // Registers are written as double words; a byte write replaces one byte of it
             const shift = 8 * (addr & 3);
-            this.write32(addr & ~3, this.read32(addr & ~3) & ~(0xFF << shift) | value << shift);
+            const register = offset(addr) & ~3;
+            this.write32(register, this.read32(register) & ~(0xFF << shift) | value << shift);
         },
-        addr => this.read32(addr),
-        (addr, value) => this.write32(addr, value));
+        addr => this.read32(offset(addr)),
+        (addr, value) => this.write32(offset(addr), value));
 
     cpu.devices.pci.register_device(this);
 }
 
-AHCIController.prototype.read32 = function(addr)
+/** @param {number} offset Of the register in the memory of the controller */
+AHCIController.prototype.read32 = function(offset)
 {
-    const offset = addr - AHCI_MEM_ADDRESS;
-
     if(offset >= HBA_PORTS)
     {
         const port = this.ports[offset - HBA_PORTS >> 7];
@@ -169,10 +174,8 @@ AHCIController.prototype.read32 = function(addr)
     }
 };
 
-AHCIController.prototype.write32 = function(addr, value)
+AHCIController.prototype.write32 = function(offset, value)
 {
-    const offset = addr - AHCI_MEM_ADDRESS;
-
     if(offset >= HBA_PORTS)
     {
         const port = this.ports[offset - HBA_PORTS >> 7];
@@ -187,6 +190,7 @@ AHCIController.prototype.write32 = function(addr, value)
             {
                 this.ghc = GHC_AE;
                 this.interrupt_status = 0;
+                // The addresses of the command list and of the received FIS survive (10.4.3)
                 this.ports.forEach(port => port.reset());
             }
             else
@@ -239,8 +243,8 @@ AHCIController.prototype.set_state = function(state)
 {
     this.ghc = state[0];
     this.interrupt_status = state[1];
+    // The interrupt line is part of the state of the interrupt controllers
     this.ports.forEach((port, i) => port.set_state(state[2][i]));
-    this.update_irq();
 };
 
 /**
@@ -256,21 +260,23 @@ function AHCIPort(controller, index, disk)
 
     // A command slot is being worked on. Further slots wait in command_issue
     this.running = false;
+    // Counts the times that the commands in work were given up: a disk that answers one of
+    // them later must not touch guest memory or the registers
+    this.commands_cancelled = 0;
 
+    this.command_list_base = 0;
+    this.fis_base = 0;
     this.reset();
 }
 
 AHCIPort.prototype.reset = function()
 {
-    this.command_list_base = 0;
-    this.fis_base = 0;
+    this.cancel_commands();
     this.interrupt_status = 0;
     this.interrupt_enable = 0;
     this.command = CMD_SUD | CMD_POD;
     this.sata_control = 0;
     this.sata_error = 0;
-    this.sata_active = 0;
-    this.command_issue = 0;
     this.task_file = this.disk ? ATA_SR_DRDY | ATA_SR_DSC : 0x7F;
 };
 
@@ -314,6 +320,11 @@ AHCIPort.prototype.write = function(offset, value)
             this.controller.update_irq();
             break;
         case PORT_CMD:
+            if(this.command & CMD_ST && !(value & CMD_ST))
+            {
+                // The command list stops: a driver reuses it once CR is clear
+                this.cancel_commands();
+            }
             this.command = value & CMD_WRITABLE |
                 (value & CMD_ST ? CMD_CR : 0) | (value & CMD_FRE ? CMD_FR : 0);
             this.run_next_command();
@@ -338,6 +349,14 @@ AHCIPort.prototype.write = function(offset, value)
             this.run_next_command();
             break;
     }
+};
+
+AHCIPort.prototype.cancel_commands = function()
+{
+    this.commands_cancelled++;
+    this.running = false;
+    this.command_issue = 0;
+    this.sata_active = 0;
 };
 
 AHCIPort.prototype.run_next_command = function()
@@ -391,33 +410,28 @@ AHCIPort.prototype.run_next_command = function()
 
         case ATA_CMD_READ_DMA:
         case ATA_CMD_READ_DMA_EXT:
-            if(lba + count > this.sector_count)
-            {
-                this.finish(slot, header_addr, 0, ATA_ER_IDNF);
-                break;
-            }
-            this.running = true;
-            this.disk.get(lba * SECTOR_SIZE, count * SECTOR_SIZE, data =>
-            {
-                this.running = false;
-                this.finish(slot, header_addr, this.write_to_prdt(table_addr, prdt_length, data), 0);
-            });
-            break;
-
         case ATA_CMD_WRITE_DMA:
         case ATA_CMD_WRITE_DMA_EXT:
+        {
+            const is_write = command === ATA_CMD_WRITE_DMA || command === ATA_CMD_WRITE_DMA_EXT;
+            const regions = this.prdt_entries(table_addr, prdt_length);
+            const byte_count = count * SECTOR_SIZE;
+
             if(lba + count > this.sector_count)
             {
                 this.finish(slot, header_addr, 0, ATA_ER_IDNF);
-                break;
             }
-            this.running = true;
-            this.disk.set(lba * SECTOR_SIZE, this.read_from_prdt(table_addr, prdt_length, count * SECTOR_SIZE), () =>
+            else if(regions.reduce((sum, region) => sum + region.length, 0) < byte_count)
             {
-                this.running = false;
-                this.finish(slot, header_addr, count * SECTOR_SIZE, 0);
-            });
+                // The guest names less memory than the command transfers
+                this.finish(slot, header_addr, 0, ATA_ER_ABRT);
+            }
+            else
+            {
+                this.transfer(slot, header_addr, regions, lba * SECTOR_SIZE, byte_count, is_write);
+            }
             break;
+        }
 
         case ATA_CMD_FLUSH_CACHE:
         case ATA_CMD_FLUSH_CACHE_EXT:
@@ -436,6 +450,86 @@ AHCIPort.prototype.run_next_command = function()
             dbg_log("ahci" + this.index + ": unimplemented command " + h(command, 2), LOG_DISK);
             this.finish(slot, header_addr, 0, ATA_ER_ABRT);
     }
+};
+
+/**
+ * Move the data of a read or write between the disk and the regions of guest memory that the
+ * command names, in pieces: a host that pages guest memory or stores the disk takes only so
+ * much at once.
+ */
+AHCIPort.prototype.transfer = function(slot, header_addr, regions, disk_offset, byte_count, is_write)
+{
+    const cancelled = this.commands_cancelled;
+    let done = 0;
+    let region = 0;
+    let region_offset = 0;
+
+    // Call f(addr, count) for the next `count` bytes of guest memory
+    const for_each_region = (count, f) =>
+    {
+        while(count > 0)
+        {
+            const piece = Math.min(count, regions[region].length - region_offset);
+            f(regions[region].addr + region_offset, piece);
+            count -= piece;
+            region_offset += piece;
+            if(region_offset === regions[region].length)
+            {
+                region++;
+                region_offset = 0;
+            }
+        }
+    };
+
+    const next = () =>
+    {
+        if(cancelled !== this.commands_cancelled)
+        {
+            return;
+        }
+        if(done === byte_count)
+        {
+            this.running = false;
+            this.finish(slot, header_addr, byte_count, 0);
+            return;
+        }
+
+        const count = Math.min(TRANSFER_PIECE_SIZE, byte_count - done);
+        const offset = disk_offset + done;
+        done += count;
+
+        if(is_write)
+        {
+            const data = new Uint8Array(count);
+            let at = 0;
+            for_each_region(count, (addr, piece) =>
+            {
+                data.set(this.cpu.read_blob(addr, piece), at);
+                at += piece;
+            });
+            this.disk.set(offset, data, next);
+        }
+        else
+        {
+            this.disk.get(offset, count, data =>
+            {
+                if(cancelled !== this.commands_cancelled)
+                {
+                    return;
+                }
+                let at = 0;
+                for_each_region(count, (addr, piece) =>
+                {
+                    this.cpu.write_blob(data.subarray(at, at + piece), addr);
+                    at += piece;
+                });
+                next();
+            });
+        }
+    };
+
+    this.running = true;
+    next();
 };
 
 /**
@@ -520,23 +614,6 @@ AHCIPort.prototype.write_to_prdt = function(table_addr, prdt_length, data)
         offset += count;
     }
     return offset;
-};
-
-AHCIPort.prototype.read_from_prdt = function(table_addr, prdt_length, length)
-{
-    const data = new Uint8Array(length);
-    let offset = 0;
-    for(const entry of this.prdt_entries(table_addr, prdt_length))
-    {
-        const count = Math.min(entry.length, length - offset);
-        if(count <= 0)
-        {
-            break;
-        }
-        data.set(this.cpu.read_blob(entry.addr, count), offset);
-        offset += count;
-    }
-    return data;
 };
 
 AHCIPort.prototype.identify = function()

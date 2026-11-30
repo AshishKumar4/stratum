@@ -318,6 +318,16 @@ pub unsafe fn enter16(size: i32, mut nesting_level: i32) {
     let frame_temp = read_reg32(ESP) - 2;
 
     if nesting_level > 0 {
+        // Fault before the stack changes: what follows must not fail
+        let pushed = 2 * nesting_level;
+        return_on_pagefault!(writable_or_pagefault(
+            ss + (frame_temp - pushed & ss_mask),
+            pushed + 2
+        ));
+        for i in 1..nesting_level {
+            return_on_pagefault!(safe_read16(ss + (read_reg32(EBP) - 2 * i & ss_mask)));
+        }
+
         let mut tmp_ebp = read_reg32(EBP);
         for _ in 1..nesting_level {
             tmp_ebp -= 2;
@@ -348,6 +358,16 @@ pub unsafe fn enter32(size: i32, mut nesting_level: i32) {
     let frame_temp = read_reg32(ESP) - 4;
 
     if nesting_level > 0 {
+        // Fault before the stack changes: what follows must not fail
+        let pushed = 4 * nesting_level;
+        return_on_pagefault!(writable_or_pagefault(
+            ss + (frame_temp - pushed & ss_mask),
+            pushed + 4
+        ));
+        for i in 1..nesting_level {
+            return_on_pagefault!(safe_read32s(ss + (read_reg32(EBP) - 4 * i & ss_mask)));
+        }
+
         let mut tmp_ebp = read_reg32(EBP);
         for _ in 1..nesting_level {
             tmp_ebp -= 4;
