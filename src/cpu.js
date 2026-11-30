@@ -647,6 +647,8 @@ CPU.prototype.wasm_patch = function()
     this.ram_stats = get_import("ram_stats");
     // A host with a memory store calls this when the store has made durable what it was given
     this.ram_writes_synced = get_import("ram_writes_synced");
+    // A host that schedules the cpu itself (options.yield) limits each run of it with this
+    this.set_main_loop_instructions = get_import("set_main_loop_instructions");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");

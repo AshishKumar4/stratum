@@ -3417,10 +3417,18 @@ pub unsafe fn main_loop() -> f64 {
     idle_time
 }
 
+/// How many instructions a call of main_loop runs. 0: as many as fit in TIME_PER_FRAME. A host
+/// that cannot read a clock while the cpu runs sets this (see count_work)
+static mut MAIN_LOOP_INSTRUCTIONS: u32 = 0;
+
+#[no_mangle]
+pub unsafe fn set_main_loop_instructions(instructions: u32) { MAIN_LOOP_INSTRUCTIONS = instructions }
+
 unsafe fn run_main_loop() -> f64 {
     profiler::stat_increment(stat::MAIN_LOOP);
 
     let start = js::microtick();
+    let start_instruction_counter = *instruction_counter;
     let multiple_cpus = smp::cpu_count() > 1;
 
     if *in_hlt {
@@ -3440,7 +3448,16 @@ unsafe fn run_main_loop() -> f64 {
     }
 
     loop {
-        do_many_cycles_native();
+        let executed = (*instruction_counter).wrapping_sub(start_instruction_counter);
+        if MAIN_LOOP_INSTRUCTIONS == 0 {
+            do_many_cycles(LOOP_COUNTER as u32);
+        }
+        else if executed < MAIN_LOOP_INSTRUCTIONS {
+            do_many_cycles(u32::min(LOOP_COUNTER as u32, MAIN_LOOP_INSTRUCTIONS - executed));
+        }
+        else {
+            break;
+        }
 
         if ram::host_sync_needed() {
             return 0.0;
@@ -3459,7 +3476,7 @@ unsafe fn run_main_loop() -> f64 {
             return t;
         }
 
-        if now - start > TIME_PER_FRAME {
+        if MAIN_LOOP_INSTRUCTIONS == 0 && now - start > TIME_PER_FRAME {
             break;
         }
     }
@@ -3467,10 +3484,10 @@ unsafe fn run_main_loop() -> f64 {
     return 0.0;
 }
 
-pub unsafe fn do_many_cycles_native() {
+unsafe fn do_many_cycles(instructions: u32) {
     profiler::stat_increment(stat::DO_MANY_CYCLES);
     let initial_instruction_counter = *instruction_counter;
-    while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
+    while (*instruction_counter).wrapping_sub(initial_instruction_counter) < instructions
         && !*in_hlt
         && !ram::host_sync_needed()
     {
