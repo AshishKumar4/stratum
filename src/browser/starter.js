@@ -27,6 +27,7 @@ import { FS } from "../../lib/filesystem.js";
 // The pieces of the emulated network stack, for hosts that write their own adapter
 // (options.network_adapter)
 export * as fake_network from "./fake_network.js";
+export { FetchNetworkAdapter };
 
 /**
  * Constructor for emulator instances.
@@ -350,7 +351,16 @@ V86.prototype.continue_init = async function(emulator, options)
         this.absolute_pointer_enabled = enabled;
     }, this);
 
-    if(screen_options.container)
+    const fill_screen_buffer = () => this.v86.cpu.devices.vga && this.v86.cpu.devices.vga.screen_fill_buffer();
+
+    if(options.screen_adapter)
+    {
+        // The host's own screen: a function that returns an object with the interface of
+        // DummyScreenAdapter. It gets a function that makes the display device call
+        // update_buffer with what changed since the last call
+        this.screen_adapter = options.screen_adapter(fill_screen_buffer);
+    }
+    else if(screen_options.container)
     {
         this.screen_adapter = new ScreenAdapter(screen_options, () => this.v86.cpu.devices.vga && this.v86.cpu.devices.vga.screen_fill_buffer());
     }

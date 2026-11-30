@@ -2528,7 +2528,7 @@ VGAScreen.prototype.screen_fill_buffer = function()
         return;
     }
 
-    if(this.image_data.data.byteLength === 0)
+    if(this.image_data.data.buffer !== this.cpu.wasm_memory.buffer)
     {
         // wasm memory resized
         const buffer = new Uint8ClampedArray(this.cpu.wasm_memory.buffer, this.dest_buffet_offset, 4 * this.virtual_width * this.virtual_height);
