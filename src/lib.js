@@ -46,6 +46,7 @@ export var view = function(constructor, memory, offset, length)
  * @param {number=} len
  * @return {string}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export function h(n, len)
 {
     if(!n)

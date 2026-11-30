@@ -34,10 +34,22 @@ function do_the_log(message)
     }
 }
 
+// The release build is made with esbuild, which removes calls of the functions that are marked
+// this way: without DEBUG they do nothing, but their arguments would still be evaluated
+
 /**
- * @type {function((string|number), number=)}
+ * @param {string|number} stuff
+ * @param {number=} level
  */
-export const dbg_log = (function()
+/* @__NO_SIDE_EFFECTS__ */
+export function dbg_log(stuff, level)
+{
+    if(!DEBUG) return;
+
+    dbg_log_impl(stuff, level);
+}
+
+const dbg_log_impl = (function()
 {
     if(!DEBUG)
     {
@@ -109,6 +121,7 @@ export const dbg_log = (function()
 /**
  * @param {number=} level
  */
+/* @__NO_SIDE_EFFECTS__ */
 export function dbg_trace(level)
 {
     if(!DEBUG) return;
@@ -121,6 +134,7 @@ export function dbg_trace(level)
  * @param {string=} msg
  * @param {number=} level
  */
+/* @__NO_SIDE_EFFECTS__ */
 export function dbg_assert(cond, msg, level)
 {
     if(!DEBUG) return;
