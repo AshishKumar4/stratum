@@ -33,6 +33,7 @@ mod wasm {
 }
 
 pub mod js {
+    #[link(wasm_import_module = "env")]
     extern "C" {
         pub fn cpu_exception_hook(interrupt: i32) -> bool;
         pub fn microtick() -> f64;
@@ -70,8 +71,6 @@ pub union reg128 {
     pub u64: [u64; 2],
     pub f32: [f32; 4],
     pub f64: [f64; 2],
-    #[cfg(target_feature = "simd128")]
-    pub v128: core::arch::wasm32::v128,
 }
 
 pub const CHECK_MISSED_ENTRY_POINTS: bool = false;
@@ -166,6 +165,7 @@ pub const PAGE_TABLE_ACCESSED_MASK: i32 = 1 << 5;
 pub const PAGE_TABLE_DIRTY_MASK: i32 = 1 << 6;
 pub const PAGE_TABLE_PSE_MASK: i32 = 1 << 7;
 pub const PAGE_TABLE_GLOBAL_MASK: i32 = 1 << 8;
+pub const PAGE_TABLE_NX_MASK: u64 = 1 << 63;
 pub const MMAP_BLOCK_BITS: i32 = 17;
 pub const MMAP_BLOCK_SIZE: i32 = 1 << MMAP_BLOCK_BITS;
 pub const CR0_PE: i32 = 1;
@@ -240,6 +240,8 @@ pub const MSR_PKG_C2_RESIDENCY: i32 = 0x60D;
 pub const IA32_KERNEL_GS_BASE: i32 = 0xC0000101u32 as i32;
 pub const MSR_AMD64_LS_CFG: i32 = 0xC0011020u32 as i32;
 pub const MSR_AMD64_DE_CFG: i32 = 0xC0011029u32 as i32;
+pub const MSR_EFER: i32 = 0xC0000080u32 as i32;
+pub const EFER_NXE: u64 = 1 << 11;
 
 pub const IA32_APIC_BASE_BSP: i32 = 1 << 8;
 pub const IA32_APIC_BASE_EXTD: i32 = 1 << 10;
@@ -262,6 +264,7 @@ pub const TLB_NO_USER: i32 = 1 << 2;
 pub const TLB_IN_MAPPED_RANGE: i32 = 1 << 3;
 pub const TLB_GLOBAL: i32 = 1 << 4;
 pub const TLB_HAS_CODE: i32 = 1 << 5;
+pub const TLB_NO_EXEC: i32 = 1 << 6;
 pub const IVT_SIZE: u32 = 0x400;
 pub const CPU_EXCEPTION_DE: i32 = 0;
 pub const CPU_EXCEPTION_DB: i32 = 1;
@@ -331,7 +334,18 @@ pub static mut valid_tlb_entries_count: i32 = 0;
 
 pub static mut in_jit: bool = false;
 
-pub static mut jit_fault: Option<(i32, Option<i32>)> = None;
+#[cfg(debug_assertions)]
+#[no_mangle]
+pub unsafe fn debug_clear_in_jit() { in_jit = false; }
+
+pub enum JitExitReason {
+    None,
+    CpuException { code: i32, error_code: Option<i32> },
+    SelfModifyingCodeBail,
+    ApicWriteBail,
+}
+
+pub static mut jit_exit_reason: JitExitReason = JitExitReason::None;
 
 pub enum LastJump {
     Interrupt {
@@ -427,6 +441,11 @@ impl SegmentDescriptor {
     pub fn set_busy(&self) -> SegmentDescriptor {
         SegmentDescriptor {
             raw: self.raw | 2 << 40,
+        }
+    }
+    pub fn clear_busy(&self) -> SegmentDescriptor {
+        SegmentDescriptor {
+            raw: self.raw & !(2 << 40),
         }
     }
     pub fn set_accessed(&self) -> SegmentDescriptor {
@@ -546,10 +565,10 @@ pub unsafe fn iret(is_16: bool) {
     dbg_assert!(!vm86_mode());
 
     if *flags & FLAG_NT != 0 {
-        if DEBUG {
-            panic!("NT");
-        }
-        trigger_gp(0);
+        // nested task: return to the task linked through the back-link field of the current tss
+        let tss_offset = *segment_offsets.offset(TR as isize);
+        let backlink = return_on_pagefault!(safe_read16(tss_offset + TSR_BACKLINK));
+        do_task_switch(backlink, None, TaskSwitchSource::Iret);
         return;
     }
 
@@ -863,9 +882,8 @@ pub unsafe fn call_interrupt_vector(
                 dpl
             );
             dbg_trace();
-            dbg_assert!(descriptor.is_32(), "TODO: Check this (likely #GP)");
             dbg_assert!(offset == 0, "TODO: Check this (likely #GP)");
-            do_task_switch(selector, error_code);
+            do_task_switch(selector, error_code, TaskSwitchSource::CallOrInt);
             return;
         }
 
@@ -1152,12 +1170,12 @@ pub unsafe fn far_jump(eip: i32, selector: i32, is_call: bool, is_osize_32: bool
     };
 
     if info.is_system() {
-        dbg_assert!(is_call, "TODO: Jump");
-
         dbg_log!("system type cs: {:x}", selector);
 
         if info.system_type() == 0xC || info.system_type() == 4 {
             // call gate
+            dbg_assert!(is_call, "TODO: Jump through call gate");
+
             let is_16 = info.system_type() == 4;
 
             if info.dpl() < *cpl || info.dpl() < cs_selector.rpl() {
@@ -1383,7 +1401,45 @@ pub unsafe fn far_jump(eip: i32, selector: i32, is_call: bool, is_osize_32: bool
             update_state_flags();
         }
         else if info.system_type() == 1 || info.system_type() == 9 {
-            dbg_assert!(false, "TODO: far call task gate");
+            // available tss
+            if info.dpl() < *cpl || info.dpl() < cs_selector.rpl() {
+                dbg_log!("#gp tss dpl < cpl or dpl < rpl: {:x}", selector);
+                trigger_gp(selector & !3);
+                return;
+            }
+
+            if !info.is_present() {
+                dbg_log!("#NP for loading not-present tss sel={:x}", selector);
+                trigger_np(selector & !3);
+                return;
+            }
+
+            do_task_switch(
+                selector,
+                None,
+                if is_call { TaskSwitchSource::CallOrInt } else { TaskSwitchSource::Jump },
+            );
+        }
+        else if info.system_type() == 5 {
+            // task gate
+            if info.dpl() < *cpl || info.dpl() < cs_selector.rpl() {
+                dbg_log!("#gp task gate dpl < cpl or dpl < rpl: {:x}", selector);
+                trigger_gp(selector & !3);
+                return;
+            }
+
+            if !info.is_present() {
+                dbg_log!("#NP for loading not-present task gate sel={:x}", selector);
+                trigger_np(selector & !3);
+                return;
+            }
+
+            let tss_selector = (info.raw >> 16) as i32 & 0xFFFF;
+            do_task_switch(
+                tss_selector,
+                None,
+                if is_call { TaskSwitchSource::CallOrInt } else { TaskSwitchSource::Jump },
+            );
         }
         else {
             dbg_assert!(false, "TODO: #gp invalid system type");
@@ -1566,7 +1622,16 @@ pub unsafe fn far_return(eip: i32, selector: i32, stack_adjust: i32, is_osize_32
 
         //adjust_stack_reg(stack_adjust);
 
-        // TODO: invalidate segments that are not accessible at this cpl (see iret)
+        for reg in [ES, DS, FS, GS] {
+            let access = *segment_access_bytes.offset(reg as isize);
+            let dpl = access >> 5 & 3;
+            let executable = access & 8 == 8;
+            let conforming = access & 4 == 4;
+            if dpl < *cpl && !(executable && conforming) {
+                *segment_is_null.offset(reg as isize) = true;
+                *sreg.offset(reg as isize) = 0;
+            }
+        }
     }
     else {
         if is_osize_32 {
@@ -1594,7 +1659,14 @@ pub unsafe fn far_return(eip: i32, selector: i32, stack_adjust: i32, is_osize_32
     update_state_flags();
 }
 
-pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>) {
+#[derive(Copy, Clone, PartialEq)]
+pub enum TaskSwitchSource {
+    Jump,
+    CallOrInt,
+    Iret,
+}
+
+pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>, source: TaskSwitchSource) {
     dbg_log!("do_task_switch sel={:x}", selector);
 
     dbg_assert!(*tss_size_32, "TODO: 16-bit TSS in task switch");
@@ -1613,8 +1685,14 @@ pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>) {
     let tss_is_16 = descriptor.system_type() <= 3;
     let tss_is_busy = (descriptor.system_type() & 2) == 2;
 
-    if (descriptor.system_type() & 2) == 2 {
-        // is busy
+    if source == TaskSwitchSource::Iret {
+        if !tss_is_busy {
+            // a task return must target a busy task
+            panic!("#TS handler");
+        }
+    }
+    else if tss_is_busy {
+        // jump, call or int to a busy task
         panic!("#GP handler");
     }
 
@@ -1662,9 +1740,21 @@ pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>) {
 
     //safe_write32(tsr_offset + TSR_LDT, *sreg.offset(reg_ldtr));
 
-    if true
-    /* is jump or call or int */
-    {
+    if source == TaskSwitchSource::Jump || source == TaskSwitchSource::Iret {
+        // mark the old task as not busy
+        let tr_selector = SegmentSelector::of_u16(*sreg.offset(TR as isize));
+        let (tr_descriptor, tr_descriptor_address) =
+            match lookup_segment_selector(tr_selector).expect("TODO: handle pagefault") {
+                Ok(desc) => desc,
+                Err(_) => {
+                    panic!("#TS handler");
+                },
+            };
+        safe_write64(tr_descriptor_address, tr_descriptor.clear_busy().raw).unwrap();
+    }
+
+    if source != TaskSwitchSource::Iret {
+        // jump, call and int mark the new task as busy (iret would not)
         safe_write64(descriptor_address, descriptor.set_busy().raw).unwrap();
     }
 
@@ -1673,9 +1763,7 @@ pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>) {
 
     dbg_assert!(!tss_is_16, "unimplemented");
 
-    if true
-    /* is call or int */
-    {
+    if source == TaskSwitchSource::CallOrInt {
         safe_write16(
             new_tsr_offset + TSR_BACKLINK,
             *sreg.offset(TR as isize) as i32,
@@ -1689,83 +1777,88 @@ pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>) {
 
     let new_eip = safe_read32s(new_tsr_offset + TSR_EIP).unwrap();
     let new_cs = safe_read16(new_tsr_offset + TSR_CS).unwrap();
-    let new_cs_selector = SegmentSelector::of_u16(new_cs as u16);
-    let new_cs_descriptor =
-        match lookup_segment_selector(new_cs_selector).expect("TODO: handle pagefault") {
-            Ok((desc, _)) => desc,
-            Err(SelectorNullOrInvalid::IsNull) => {
-                dbg_log!("null cs");
-                panic!("#TS handler");
-            },
-            Err(SelectorNullOrInvalid::OutsideOfTableLimit) => {
-                dbg_log!("invalid cs: {:x}", new_cs);
-                panic!("#TS handler");
-            },
-        };
-
-    if new_cs_descriptor.is_system() {
-        panic!("#TS handler");
-    }
-
-    if !new_cs_descriptor.is_executable() {
-        panic!("#TS handler");
-    }
-
-    if new_cs_descriptor.is_dc() && new_cs_descriptor.dpl() > new_cs_selector.rpl() {
-        dbg_log!("cs conforming and dpl > rpl: {:x}", selector.raw);
-        panic!("#TS handler");
-    }
-
-    if !new_cs_descriptor.is_dc() && new_cs_descriptor.dpl() != new_cs_selector.rpl() {
-        dbg_log!("cs non-conforming and dpl != rpl: {:x}", selector.raw);
-        panic!("#TS handler");
-    }
-
-    if !new_cs_descriptor.is_present() {
-        dbg_log!("#NP for loading not-present in cs sel={:x}", selector.raw);
-        panic!("#TS handler");
-    }
-
-    *segment_is_null.offset(CS as isize) = false;
-    *segment_limits.offset(CS as isize) = new_cs_descriptor.effective_limit();
-    *segment_offsets.offset(CS as isize) = new_cs_descriptor.base();
-    *segment_access_bytes.offset(CS as isize) = new_cs_descriptor.access_byte();
-    *sreg.offset(CS as isize) = new_cs as u16;
-
-    *cpl = new_cs_descriptor.dpl();
-    cpl_changed();
-
-    dbg_assert!((*sreg.offset(CS as isize) & 3) as u8 == *cpl);
-
-    dbg_assert!(
-        new_eip as u32 <= new_cs_descriptor.effective_limit(),
-        "todo: #gp"
-    );
-    update_cs_size(new_cs_descriptor.is_32());
+    let new_ldt = safe_read16(new_tsr_offset + TSR_LDT).unwrap();
 
     let mut new_eflags = safe_read32s(new_tsr_offset + TSR_EFLAGS).unwrap();
-
-    if true
-    /* is call or int */
-    {
-        safe_write32(tsr_offset + TSR_BACKLINK, selector.raw as i32).unwrap();
+    if source == TaskSwitchSource::CallOrInt {
         new_eflags |= FLAG_NT;
     }
 
+    load_ldt(new_ldt).unwrap();
+
+    let new_cpl;
     if new_eflags & FLAG_VM != 0 {
-        panic!("task switch to VM mode");
+        *segment_is_null.offset(CS as isize) = false;
+        *segment_offsets.offset(CS as isize) = new_cs << 4;
+        *sreg.offset(CS as isize) = new_cs as u16;
+        update_cs_size(false);
+        new_cpl = 3;
+    }
+    else {
+        let new_cs_selector = SegmentSelector::of_u16(new_cs as u16);
+        let new_cs_descriptor =
+            match lookup_segment_selector(new_cs_selector).expect("TODO: handle pagefault") {
+                Ok((desc, _)) => desc,
+                Err(SelectorNullOrInvalid::IsNull) => {
+                    dbg_log!("null cs");
+                    panic!("#TS handler");
+                },
+                Err(SelectorNullOrInvalid::OutsideOfTableLimit) => {
+                    dbg_log!("invalid cs: {:x}", new_cs);
+                    panic!("#TS handler");
+                },
+            };
+
+        if new_cs_descriptor.is_system() {
+            panic!("#TS handler");
+        }
+
+        if !new_cs_descriptor.is_executable() {
+            panic!("#TS handler");
+        }
+
+        if new_cs_descriptor.is_dc() && new_cs_descriptor.dpl() > new_cs_selector.rpl() {
+            dbg_log!("cs conforming and dpl > rpl: {:x}", selector.raw);
+            panic!("#TS handler");
+        }
+
+        if !new_cs_descriptor.is_dc() && new_cs_descriptor.dpl() != new_cs_selector.rpl() {
+            dbg_log!("cs non-conforming and dpl != rpl: {:x}", selector.raw);
+            panic!("#TS handler");
+        }
+
+        if !new_cs_descriptor.is_present() {
+            dbg_log!("#NP for loading not-present in cs sel={:x}", selector.raw);
+            panic!("#TS handler");
+        }
+
+        *segment_is_null.offset(CS as isize) = false;
+        *segment_limits.offset(CS as isize) = new_cs_descriptor.effective_limit();
+        *segment_offsets.offset(CS as isize) = new_cs_descriptor.base();
+        *segment_access_bytes.offset(CS as isize) = new_cs_descriptor.access_byte();
+        *sreg.offset(CS as isize) = new_cs as u16;
+
+        dbg_assert!(
+            new_eip as u32 <= new_cs_descriptor.effective_limit(),
+            "todo: #gp"
+        );
+        update_cs_size(new_cs_descriptor.is_32());
+
+        new_cpl = new_cs_selector.rpl();
     }
 
+    *cpl = 0; // run update_eflags at cpl 0
     update_eflags(new_eflags);
 
-    if true
-    /* call or int */
-    {
+    if new_eflags & FLAG_VM != 0 {
+        *flags |= FLAG_VM;
+    }
+    *cpl = new_cpl;
+    cpl_changed();
+
+    if source == TaskSwitchSource::CallOrInt {
         *flags |= FLAG_NT;
     }
-
-    let new_ldt = safe_read16(new_tsr_offset + TSR_LDT).unwrap();
-    load_ldt(new_ldt).unwrap();
 
     write_reg32(EAX, safe_read32s(new_tsr_offset + TSR_EAX).unwrap());
     write_reg32(ECX, safe_read32s(new_tsr_offset + TSR_ECX).unwrap());
@@ -1787,7 +1880,8 @@ pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>) {
         dbg_assert!(false);
     }
 
-    *instruction_pointer = get_seg_cs() + new_eip;
+    *instruction_pointer =
+        get_seg_cs() + if new_eflags & FLAG_VM != 0 { new_eip & 0xFFFF } else { new_eip };
 
     *segment_offsets.offset(TR as isize) = descriptor.base();
     *segment_limits.offset(TR as isize) = descriptor.effective_limit();
@@ -1834,11 +1928,11 @@ pub unsafe fn readable_or_pagefault(addr: i32, size: i32) -> OrPageFault<()> {
     dbg_assert!(size > 0);
 
     let user = *cpl == 3;
-    translate_address(addr, false, user, false, true)?;
+    translate_address(addr, false, user, false, true, false)?;
 
     let end = addr + size - 1 & !0xFFF;
     if addr & !0xFFF != end & !0xFFF {
-        translate_address(end, false, user, false, true)?;
+        translate_address(end, false, user, false, true, false)?;
     }
 
     return Ok(());
@@ -1853,48 +1947,67 @@ pub unsafe fn writable_or_pagefault_cpl(other_cpl: u8, addr: i32, size: i32) -> 
     dbg_assert!(size > 0);
 
     let user = other_cpl == 3;
-    translate_address(addr, true, user, false, true)?;
+    translate_address(addr, true, user, false, true, false)?;
 
     let end = addr + size - 1 & !0xFFF;
     if addr & !0xFFF != end & !0xFFF {
-        translate_address(end, true, user, false, true)?;
+        translate_address(end, true, user, false, true, false)?;
     }
 
     return Ok(());
 }
 
 pub fn translate_address_read_no_side_effects(address: i32) -> OrPageFault<u32> {
-    unsafe { translate_address(address, false, *cpl == 3, false, false) }
+    unsafe { translate_address(address, false, *cpl == 3, false, false, false) }
 }
 pub fn translate_address_read(address: i32) -> OrPageFault<u32> {
-    unsafe { translate_address(address, false, *cpl == 3, false, true) }
+    unsafe { translate_address(address, false, *cpl == 3, false, true, false) }
 }
 pub unsafe fn translate_address_read_jit(address: i32) -> OrPageFault<u32> {
-    translate_address(address, false, *cpl == 3, true, true)
+    translate_address(address, false, *cpl == 3, true, true, false)
+}
+pub unsafe fn translate_address_fetch(address: i32) -> OrPageFault<u32> {
+    translate_address(address, false, *cpl == 3, false, true, true)
+}
+pub unsafe fn translate_address_fetch_jit(address: i32) -> OrPageFault<u32> {
+    translate_address(address, false, *cpl == 3, true, true, true)
 }
 
 pub unsafe fn translate_address_write(address: i32) -> OrPageFault<u32> {
-    translate_address(address, true, *cpl == 3, false, true)
+    translate_address(address, true, *cpl == 3, false, true, false)
 }
-pub unsafe fn translate_address_write_jit_and_can_skip_dirty(
-    address: i32,
-) -> OrPageFault<(u32, bool)> {
+pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -> OrPageFault<u32> {
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
-        entry = do_page_walk(address, true, user, true, true)?.get();
+        entry = do_page_walk(address, true, user, true, true, false)?.get();
     }
-    Ok((
-        (entry & !0xFFF ^ address) as u32 - memory::mem8 as u32,
-        entry & TLB_HAS_CODE == 0,
-    ))
+    let has_code = entry & TLB_HAS_CODE != 0;
+    let phys_addr = (entry & !0xFFF ^ address) as u32 - memory::mem8 as u32;
+    let page = Page::page_of(phys_addr);
+    if !has_code {
+        return Ok(phys_addr);
+    }
+    let is_smc = jit::jit_page_has_wasm_table_index(page, wasm_table_index);
+    jit::jit_dirty_page(page);
+    if !is_smc {
+        return Ok(phys_addr);
+    }
+    dbg_log!(
+        "SMC: write to addr phys={:x} virt={:x} of the running module {}, exiting",
+        phys_addr,
+        address as u32,
+        wasm_table_index,
+    );
+    jit_exit_reason = JitExitReason::SelfModifyingCodeBail;
+    Err(())
 }
 
 pub unsafe fn translate_address_system_read(address: i32) -> OrPageFault<u32> {
-    translate_address(address, false, false, false, true)
+    translate_address(address, false, false, false, true, false)
 }
 pub unsafe fn translate_address_system_write(address: i32) -> OrPageFault<u32> {
-    translate_address(address, true, false, false, true)
+    translate_address(address, true, false, false, true, false)
 }
 
 #[inline(always)]
@@ -1904,15 +2017,25 @@ pub unsafe fn translate_address(
     user: bool,
     jit: bool,
     side_effects: bool,
+    is_instruction_fetch: bool,
 ) -> OrPageFault<u32> {
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     if entry
         & (TLB_VALID
             | if user { TLB_NO_USER } else { 0 }
-            | if for_writing { TLB_READONLY } else { 0 })
+            | if for_writing { TLB_READONLY } else { 0 }
+            | if is_instruction_fetch { TLB_NO_EXEC } else { 0 })
         != TLB_VALID
     {
-        entry = do_page_walk(address, for_writing, user, jit, side_effects)?.get();
+        entry = do_page_walk(
+            address,
+            for_writing,
+            user,
+            jit,
+            side_effects,
+            is_instruction_fetch,
+        )?
+        .get();
     }
     Ok((entry & !0xFFF ^ address) as u32 - memory::mem8 as u32)
 }
@@ -1921,7 +2044,7 @@ pub unsafe fn translate_address_write_and_can_skip_dirty(address: i32) -> OrPage
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
-        entry = do_page_walk(address, true, user, false, true)?.get();
+        entry = do_page_walk(address, true, user, false, true, false)?.get();
     }
     Ok((
         (entry & !0xFFF ^ address) as u32 - memory::mem8 as u32,
@@ -1937,47 +2060,9 @@ pub unsafe fn translate_address_write_and_can_skip_dirty(address: i32) -> OrPage
 // - 2 bits PDPT | 9 bits PD | 9 bits PT | 12 bits offset
 // - 2 bits PDPT | 9 bits PD | 21 bits offset (2MB huge page)
 //
-/// Resolve a guest physical address to a WASM-accessible address for reading.
-///
-/// When demand-paging is active, GPAs in [PAGED_THRESHOLD, logical_memory_size)
-/// may not be directly accessible via mem8[] if they're above memory_size (the
-/// WASM allocation).  This function ensures the page is in the hot pool first,
-/// then returns the pool frame address (which IS within WASM bounds).
-///
-/// Used by the page table walker to read page directory/table entries that the
-/// guest OS may have placed in demand-paged physical memory.
-///
-/// For GPAs within WASM bounds (< memory_size) or below PAGED_THRESHOLD,
-/// returns the address unchanged — no pool lookup needed.
-#[inline]
-unsafe fn ensure_phys_readable(gpa: u32) -> u32 {
-    let mem_size = *memory_size;
-    if gpa < mem_size {
-        return gpa;  // Within WASM allocation — directly accessible
-    }
-    let logical = *logical_memory_size;
-    let logical_boundary = if logical > 0 { logical } else { mem_size };
-    if gpa >= memory::PAGED_THRESHOLD && gpa < logical_boundary {
-        // GPA is in the demand-paged range but above WASM allocation.
-        // Ensure it's in the hot pool so we can read it via mem8[].
-        let page_gpa = gpa & !0xFFF;
-        let pool_offset = crate::cpu::page_pool::pool_lookup(page_gpa);
-        let frame_offset = if pool_offset > 0 {
-            pool_offset
-        } else {
-            memory::ext::swap_page_in(page_gpa, 0)  // read-only
-        };
-        if frame_offset > 0 {
-            return frame_offset as u32 | (gpa & 0xFFF);
-        }
-    }
-    // Fallback: return unchanged (will hit in_mapped_range → MMIO handler)
-    gpa
-}
-
 // Note that PAE entries are 64-bit, and can describe physical addresses over 32
 // bits. However, since we support only 32-bit physical addresses, we require
-// the high half of the entry to be 0.
+// the high half of the entry to be 0, except for the NX bit when EFER.NXE is set.
 #[cold]
 pub unsafe fn do_page_walk(
     addr: i32,
@@ -1985,14 +2070,17 @@ pub unsafe fn do_page_walk(
     user: bool,
     jit: bool,
     side_effects: bool,
+    is_instruction_fetch: bool,
 ) -> OrPageFault<std::num::NonZeroI32> {
     let global;
     let mut allow_user = true;
     let page = (addr as u32 >> 12) as i32;
-    let mut high;
+    let high;
 
     let cr0 = *cr;
     let cr4 = *cr.offset(4);
+    let nxe = *efer & EFER_NXE != 0;
+    let mut no_exec = false;
 
     if cr0 & CR0_PG == 0 {
         // paging disabled
@@ -2003,39 +2091,68 @@ pub unsafe fn do_page_walk(
         profiler::stat_increment(stat::TLB_MISS);
 
         let pae = cr4 & CR4_PAE != 0;
+        let pae_reserved_mask = 0x7FFF_FFFF_0000_0000 | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
 
         let (page_dir_addr, page_dir_entry) = if pae {
             let pdpt_entry = *reg_pdpte.offset(((addr as u32) >> 30) as isize);
             if pdpt_entry as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
                 if side_effects {
-                    trigger_pagefault(addr, false, for_writing, user, jit);
+                    trigger_pagefault(
+                        addr,
+                        false,
+                        for_writing,
+                        user,
+                        jit,
+                        is_instruction_fetch,
+                        false,
+                    );
                 }
                 return Err(());
             }
 
             let page_dir_addr =
                 (pdpt_entry as u32 & 0xFFFFF000) + ((((addr as u32) >> 21) & 0x1FF) << 3);
-            let page_dir_entry = memory::read64s(ensure_phys_readable(page_dir_addr));
-            dbg_assert!(
-                page_dir_entry as u64 & 0x7FFF_FFFF_0000_0000 == 0,
-                "Unsupported: Page directory entry larger than 32 bits"
-            );
-            dbg_assert!(
-                page_dir_entry & 0x8000_0000_0000_0000u64 as i64 == 0,
-                "Unsupported: NX bit"
-            );
+            let page_dir_entry = memory::read64s(page_dir_addr);
+            if page_dir_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
+                // bits 13 to 20 are reserved in a 2mb page directory entry
+                let reserved_mask = pae_reserved_mask
+                    | if page_dir_entry as i32 & PAGE_TABLE_PSE_MASK != 0 { 0x1FE000 } else { 0 };
+                if page_dir_entry as u64 & reserved_mask != 0 {
+                    if side_effects {
+                        trigger_pagefault(
+                            addr,
+                            true,
+                            for_writing,
+                            user,
+                            jit,
+                            is_instruction_fetch,
+                            true,
+                        );
+                    }
+                    return Err(());
+                }
+                no_exec = page_dir_entry as u64 & PAGE_TABLE_NX_MASK != 0;
+            }
 
             (page_dir_addr, page_dir_entry as i32)
         }
         else {
-            let page_dir_addr = *cr.offset(3) as u32 + (((addr as u32) >> 22) << 2);
-            let page_dir_entry = memory::read32s(ensure_phys_readable(page_dir_addr));
+            let page_dir_addr = (*cr.offset(3) as u32 & 0xFFFFF000) + (((addr as u32) >> 22) << 2);
+            let page_dir_entry = memory::read32s(page_dir_addr);
             (page_dir_addr, page_dir_entry)
         };
 
         if page_dir_entry & PAGE_TABLE_PRESENT_MASK == 0 {
             if side_effects {
-                trigger_pagefault(addr, false, for_writing, user, jit);
+                trigger_pagefault(
+                    addr,
+                    false,
+                    for_writing,
+                    user,
+                    jit,
+                    is_instruction_fetch,
+                    false,
+                );
             }
             return Err(());
         }
@@ -2044,12 +2161,23 @@ pub unsafe fn do_page_walk(
         let mut allow_write = page_dir_entry & PAGE_TABLE_RW_MASK != 0;
         allow_user &= page_dir_entry & PAGE_TABLE_USER_MASK != 0;
 
-        if 0 != page_dir_entry & PAGE_TABLE_PSE_MASK && 0 != cr4 & CR4_PSE {
+        if 0 != page_dir_entry & PAGE_TABLE_PSE_MASK && (pae || 0 != cr4 & CR4_PSE) {
             // size bit is set
 
-            if for_writing && !allow_write && !kernel_write_override || user && !allow_user {
+            if for_writing && !allow_write && !kernel_write_override
+                || user && !allow_user
+                || is_instruction_fetch && no_exec
+            {
                 if side_effects {
-                    trigger_pagefault(addr, true, for_writing, user, jit);
+                    trigger_pagefault(
+                        addr,
+                        true,
+                        for_writing,
+                        user,
+                        jit,
+                        is_instruction_fetch,
+                        false,
+                    );
                 }
                 return Err(());
             }
@@ -2076,22 +2204,31 @@ pub unsafe fn do_page_walk(
             let (page_table_addr, page_table_entry) = if pae {
                 let page_table_addr =
                     (page_dir_entry as u32 & 0xFFFFF000) + (((addr as u32 >> 12) & 0x1FF) << 3);
-                let page_table_entry = memory::read64s(ensure_phys_readable(page_table_addr));
-                dbg_assert!(
-                    page_table_entry as u64 & 0x7FFF_FFFF_0000_0000 == 0,
-                    "Unsupported: Page table entry larger than 32 bits"
-                );
-                dbg_assert!(
-                    page_table_entry & 0x8000_0000_0000_0000u64 as i64 == 0,
-                    "Unsupported: NX bit"
-                );
+                let page_table_entry = memory::read64s(page_table_addr);
+                if page_table_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
+                    if page_table_entry as u64 & pae_reserved_mask != 0 {
+                        if side_effects {
+                            trigger_pagefault(
+                                addr,
+                                true,
+                                for_writing,
+                                user,
+                                jit,
+                                is_instruction_fetch,
+                                true,
+                            );
+                        }
+                        return Err(());
+                    }
+                    no_exec |= page_table_entry as u64 & PAGE_TABLE_NX_MASK != 0;
+                }
 
                 (page_table_addr, page_table_entry as i32)
             }
             else {
                 let page_table_addr =
                     (page_dir_entry as u32 & 0xFFFFF000) + (((addr as u32 >> 12) & 0x3FF) << 2);
-                let page_table_entry = memory::read32s(ensure_phys_readable(page_table_addr));
+                let page_table_entry = memory::read32s(page_table_addr);
                 (page_table_addr, page_table_entry)
             };
 
@@ -2102,9 +2239,18 @@ pub unsafe fn do_page_walk(
             if !present
                 || for_writing && !allow_write && !kernel_write_override
                 || user && !allow_user
+                || is_instruction_fetch && no_exec
             {
                 if side_effects {
-                    trigger_pagefault(addr, present, for_writing, user, jit);
+                    trigger_pagefault(
+                        addr,
+                        present,
+                        for_writing,
+                        user,
+                        jit,
+                        is_instruction_fetch,
+                        false,
+                    );
                 }
                 return Err(());
             }
@@ -2155,49 +2301,6 @@ pub unsafe fn do_page_walk(
         dbg_assert!(found);
     }
 
-    // ── Demand-paging: swap cold pages into WASM hot-pool frames ─────────────
-    // Two-level lookup to eliminate WASM→JS FFI on TLB-miss hot pages:
-    //
-    // 1. pool_lookup(high): pure WASM array read, O(1), no FFI.
-    //    Returns the WASM byte offset if the frame is in the hot pool (warm miss).
-    //    Also sets the reference bit for the Clock eviction algorithm.
-    //
-    // 2. Only on pool miss (cold miss): call JS swap_page_in, which loads the
-    //    4 KB page from DO SQLite, places it in a Clock frame, calls pool_register
-    //    to update FRAME_MAP, and returns the WASM frame offset.
-    //
-    // The TLB entry is built the same way regardless of path: `high` is replaced
-    // by the frame offset so (high + mem8_ptr) points directly into WASM linear
-    // memory — identical encoding to non-paged resident pages.
-    //
-    // Demand-page GPAs in [PAGED_THRESHOLD, logical_boundary).
-    // The logical boundary is logical_memory_size when demand-paging is active
-    // (set from JS), otherwise memory_size.  Addresses >= logical_boundary are
-    // MMIO (VGA LFB, APIC, AHCI, HPET…) and must NOT be demand-paged — they
-    // need to reach mmap_write32 → device handlers → vga::mark_dirty etc.
-    let logical = unsafe { *logical_memory_size };
-    let logical_boundary = if logical > 0 { logical } else { unsafe { *memory_size } };
-    if high >= memory::PAGED_THRESHOLD && high < logical_boundary {
-        let pool_offset = unsafe { crate::cpu::page_pool::pool_lookup(high) };
-        // pool_lookup returns 0 (UNMAPPED) on miss, >0 on hit (valid frame offsets
-        // are always >= PAGED_THRESHOLD = 16 MB).  swap_page_in returns >0 on
-        // success, -1 on error.
-        let frame_offset = if pool_offset > 0 {
-            pool_offset
-        } else {
-            // Cold miss: cross to JS, which loads from SQLite and calls pool_register.
-            unsafe { memory::ext::swap_page_in(high, for_writing as i32) }
-        };
-        if frame_offset > 0 {
-            high = frame_offset as u32;
-        }
-        // On error (frame_offset <= 0): fall through unchanged.  `high` remains
-        // the original GPA which is ≥ memory_size (for demand-paged ranges above
-        // WASM allocation).  in_mapped_range(high) returns true → TLB_IN_MAPPED_RANGE
-        // → mmap_read/write handler → returns 0xFF.  Guest sees a bus error rather
-        // than a WASM OOB crash.
-    }
-
     let is_in_mapped_range = memory::in_mapped_range(high);
     let has_code = if side_effects {
         !is_in_mapped_range && jit::jit_page_has_code(Page::page_of(high))
@@ -2213,7 +2316,8 @@ pub unsafe fn do_page_walk(
         | if allow_user { 0 } else { TLB_NO_USER }
         | if is_in_mapped_range { TLB_IN_MAPPED_RANGE } else { 0 }
         | if global && 0 != cr4 & CR4_PGE { TLB_GLOBAL } else { 0 }
-        | if has_code { TLB_HAS_CODE } else { 0 };
+        | if has_code { TLB_HAS_CODE } else { 0 }
+        | if no_exec { TLB_NO_EXEC } else { 0 };
 
     let tlb_entry = (high + memory::mem8 as u32) as i32 ^ page << 12 | info_bits as i32;
 
@@ -2223,7 +2327,8 @@ pub unsafe fn do_page_walk(
         // of memory accesses
         tlb_data[page as usize] = tlb_entry;
 
-        jit::update_tlb_code(Page::page_of(addr as u32), Page::page_of(high));
+        let virt_page = Page::page_of(addr as u32);
+        jit::update_tlb_code(virt_page, Page::page_of(high));
     }
 
     Ok(if DEBUG {
@@ -2288,7 +2393,10 @@ pub unsafe fn trigger_de_jit(eip_offset_in_page: i32) {
     dbg_log!("#de in jit mode");
     dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
     *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
-    jit_fault = Some((CPU_EXCEPTION_DE, None))
+    jit_exit_reason = JitExitReason::CpuException {
+        code: CPU_EXCEPTION_DE,
+        error_code: None,
+    }
 }
 
 #[no_mangle]
@@ -2296,7 +2404,10 @@ pub unsafe fn trigger_ud_jit(eip_offset_in_page: i32) {
     dbg_log!("#ud in jit mode");
     dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
     *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
-    jit_fault = Some((CPU_EXCEPTION_UD, None))
+    jit_exit_reason = JitExitReason::CpuException {
+        code: CPU_EXCEPTION_UD,
+        error_code: None,
+    }
 }
 
 #[no_mangle]
@@ -2304,7 +2415,10 @@ pub unsafe fn trigger_nm_jit(eip_offset_in_page: i32) {
     dbg_log!("#nm in jit mode");
     dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
     *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
-    jit_fault = Some((CPU_EXCEPTION_NM, None))
+    jit_exit_reason = JitExitReason::CpuException {
+        code: CPU_EXCEPTION_NM,
+        error_code: None,
+    }
 }
 
 #[no_mangle]
@@ -2312,13 +2426,24 @@ pub unsafe fn trigger_gp_jit(code: i32, eip_offset_in_page: i32) {
     dbg_log!("#gp in jit mode");
     dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
     *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
-    jit_fault = Some((CPU_EXCEPTION_GP, Some(code)))
+    jit_exit_reason = JitExitReason::CpuException {
+        code: CPU_EXCEPTION_GP,
+        error_code: Some(code),
+    }
 }
 
 #[no_mangle]
-pub unsafe fn trigger_fault_end_jit() {
+pub unsafe fn exit_jit() {
     #[allow(static_mut_refs)]
-    let (code, error_code) = jit_fault.take().unwrap();
+    let (code, error_code) = match std::mem::replace(&mut jit_exit_reason, JitExitReason::None) {
+        JitExitReason::CpuException { code, error_code } => (code, error_code),
+        JitExitReason::SelfModifyingCodeBail => return,
+        JitExitReason::ApicWriteBail => return,
+        JitExitReason::None => {
+            dbg_assert!(false, "exit_jit without exit reason");
+            return;
+        },
+    };
     if DEBUG {
         if js::cpu_exception_hook(code) {
             return;
@@ -2333,20 +2458,30 @@ pub unsafe fn trigger_fault_end_jit() {
 /// - translate_address_{read,write}_jit do the normal page walk and call this method with
 ///   jit=true when a page fault happens
 /// - this method prepares a page fault by setting cr2, and writes the error code
-///   into jit_fault. This method *doesn't* trigger the interrupt, as registers are
+///   into jit_exit_reason. This method *doesn't* trigger the interrupt, as registers are
 ///   still stored in the wasm module
 /// - back in the wasm module, the generated code detects the page fault, restores the registers
-///   and finally calls trigger_fault_end_jit, which does the interrupt
+///   and finally calls exit_jit, which does the interrupt
 ///
 /// Non-jit resets the instruction pointer and does the PF interrupt directly
-pub unsafe fn trigger_pagefault(addr: i32, present: bool, write: bool, user: bool, jit: bool) {
+pub unsafe fn trigger_pagefault(
+    addr: i32,
+    present: bool,
+    write: bool,
+    user: bool,
+    jit: bool,
+    is_instruction_fetch: bool,
+    rsvd: bool,
+) {
     if config::LOG_PAGE_FAULTS {
         dbg_log!(
-            "page fault{} w={} u={} p={} eip={:x} cr2={:x}",
+            "page fault{} w={}, x={}, u={} p={} r={} eip={:x} cr2={:x}",
             if jit { "jit" } else { "" },
             write as i32,
+            is_instruction_fetch as i32,
             user as i32,
             present as i32,
+            rsvd as i32,
             *previous_ip,
             addr
         );
@@ -2358,12 +2493,26 @@ pub unsafe fn trigger_pagefault(addr: i32, present: bool, write: bool, user: boo
     let page = ((addr as u32) >> 12) as i32;
     clear_tlb_code(page);
     tlb_data[page as usize] = 0;
-    let error_code = (user as i32) << 2 | (write as i32) << 1 | present as i32;
+    let instruction_fetch = is_instruction_fetch
+        && (*cr.offset(4) & CR4_SMEP != 0 || *cr.offset(4) & CR4_PAE != 0 && *efer & EFER_NXE != 0);
+    let error_code = (instruction_fetch as i32) << 4
+        | (rsvd as i32) << 3
+        | (user as i32) << 2
+        | (write as i32) << 1
+        | present as i32;
     if jit {
-        jit_fault = Some((CPU_EXCEPTION_PF, Some(error_code)));
+        jit_exit_reason = JitExitReason::CpuException {
+            code: CPU_EXCEPTION_PF,
+            error_code: Some(error_code),
+        };
     }
     else {
         *instruction_pointer = *previous_ip;
+        if DEBUG {
+            if js::cpu_exception_hook(CPU_EXCEPTION_PF) {
+                return;
+            }
+        }
         call_interrupt_vector(CPU_EXCEPTION_PF, false, Some(error_code));
     }
 }
@@ -2441,7 +2590,7 @@ pub const DISABLE_EIP_TRANSLATION_OPTIMISATION: bool = false;
 pub unsafe fn read_imm8() -> OrPageFault<i32> {
     let eip = *instruction_pointer;
     if DISABLE_EIP_TRANSLATION_OPTIMISATION || 0 != eip & !0xFFF ^ *last_virt_eip {
-        *eip_phys = (translate_address_read(eip)? ^ eip as u32) as i32;
+        *eip_phys = (translate_address_fetch(eip)? ^ eip as u32) as i32;
         *last_virt_eip = eip & !0xFFF
     }
     dbg_assert!(!memory::in_mapped_range((*eip_phys ^ eip) as u32));
@@ -2803,6 +2952,7 @@ pub unsafe fn set_cr0(cr0: i32) {
     }
 
     if *cr.offset(4) & CR4_PAE != 0
+        && cr0 & CR0_PG != 0
         && old_cr0 & (CR0_CD | CR0_NW | CR0_PG) != cr0 & (CR0_CD | CR0_NW | CR0_PG)
     {
         load_pdpte(*cr.offset(3))
@@ -2812,31 +2962,29 @@ pub unsafe fn set_cr0(cr0: i32) {
     *segment_access_bytes.offset(CS as isize) = 0x80 | 0x10 | 0x08 | 0x02; // P dpl0 S E RW
 }
 
-pub unsafe fn set_cr3(mut cr3: i32) {
+pub unsafe fn set_cr3(cr3: i32) {
     if false {
         dbg_log!("cr3 <- {:x}", cr3);
     }
-    if *cr.offset(4) & CR4_PAE != 0 {
-        cr3 &= !0b1111;
+    *cr.offset(3) = cr3;
+    if *cr.offset(4) & CR4_PAE != 0 && *cr.offset(0) & CR0_PG != 0 {
         load_pdpte(cr3);
     }
-    else {
-        cr3 &= !0b111111100111;
-        dbg_assert!(cr3 & 0xFFF == 0, "TODO");
-    }
-    *cr.offset(3) = cr3;
     clear_tlb();
 }
 
 pub unsafe fn load_pdpte(cr3: i32) {
-    dbg_assert!(cr3 & 0b1111 == 0);
+    let pdpt_addr = cr3 as u32 & !0x1F;
+    // dbg_log!("load_pdpte cr3={:#010x}", cr3 as u32);
     for i in 0..4 {
-        let mut pdpt_entry = memory::read64s(cr3 as u32 + 8 * i as u32) as u64;
+        let mut pdpt_entry = memory::read64s(pdpt_addr + 8 * i as u32) as u64;
         pdpt_entry &= !0b1110_0000_0000;
-        dbg_assert!(pdpt_entry & 0b11000 == 0, "TODO");
+        // bits 3 (PWT) and 4 (PCD) are valid in PDPTE; ignore them (no cache emulation)
+        pdpt_entry &= !0b11000;
         dbg_assert!(
             pdpt_entry as u64 & 0xFFFF_FFFF_0000_0000 == 0,
-            "Unsupported: PDPT entry larger than 32 bits"
+            "Unsupported: PDPT entry larger than 32 bits: {:#018x}",
+            pdpt_entry
         );
         if pdpt_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
             dbg_assert!(
@@ -3139,7 +3287,7 @@ pub unsafe fn cycle_internal() {
 pub unsafe fn get_phys_eip() -> OrPageFault<u32> {
     let eip = *instruction_pointer;
     if 0 != eip & !0xFFF ^ *last_virt_eip {
-        *eip_phys = (translate_address_read(eip)? ^ eip as u32) as i32;
+        *eip_phys = (translate_address_fetch(eip)? ^ eip as u32) as i32;
         *last_virt_eip = eip & !0xFFF
     }
     let phys_addr = (*eip_phys ^ eip) as u32;
@@ -3152,8 +3300,7 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
     dbg_assert!(!memory::in_mapped_range(phys_addr));
 
     jit_block_boundary = false;
-    let mut i: u32 = 0;
-    let initial_instruction_counter = *instruction_counter;
+    let mut i = 0;
 
     loop {
         if CHECK_MISSED_ENTRY_POINTS {
@@ -3165,19 +3312,7 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
             }
         }
 
-        // Flush accumulated instruction count to the global counter BEFORE
-        // dispatching the instruction.  I/O instructions (IN/OUT) trigger
-        // JS port handlers that call v86.microtick(), which reads the global
-        // instruction_counter to derive synthetic time.  Without this flush,
-        // microtick sees a stale counter (delta=0) for all I/O within the
-        // interpreter batch, breaking PIT ref_toggle timing.
-        //
-        // Cost: one WASM i32.store per instruction — negligible vs run_instruction().
-        // JIT-compiled I/O opcodes flush via gen_update_instruction_counter()
-        // before calling the JS handler; this covers the interpreter path.
-        *instruction_counter = initial_instruction_counter + i;
         i += 1;
-
         let start_eip = *instruction_pointer;
         let opcode = *memory::mem8.offset(phys_addr as isize) as i32;
         *instruction_pointer += 1;
@@ -3203,10 +3338,7 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
         debug_last_jump = LastJump::Interpreted { phys_addr };
     }
 
-    // Final flush — i was incremented but the last iteration's count
-    // wasn't written yet (the flush happens before run_instruction,
-    // so the i+=1 for the last iteration needs one more write).
-    *instruction_counter = initial_instruction_counter + i;
+    *instruction_counter += i;
 }
 
 #[no_mangle]
@@ -3236,7 +3368,7 @@ pub unsafe fn run_prefix_instruction() {
 
 pub unsafe fn segment_prefix_op(seg: i32) {
     dbg_assert!(seg <= 5 && seg >= 0);
-    *prefixes |= seg as u8 + 1;
+    *prefixes = *prefixes & !prefix::PREFIX_MASK_SEGMENT | (seg as u8 + 1);
     run_prefix_instruction();
     *prefixes = 0
 }
@@ -3448,6 +3580,17 @@ pub unsafe fn safe_read128s(addr: i32) -> OrPageFault<reg128> {
     }
 }
 
+unsafe fn jit_apic_write_bail(eip_offset_in_page: i32) {
+    let eip = *instruction_pointer & !0xFFF | eip_offset_in_page;
+    *instruction_pointer = eip;
+    if let Some(c) = tlb_code[(eip as u32 >> 12) as usize] {
+        // prevent re-entering the same instruction
+        profiler::stat_increment(stat::SAFE_WRITE_APIC_BAIL_INVALIDATE_ENTRY);
+        (*c.as_ptr()).state_table[eip as usize & 0xFFF] = u16::MAX;
+    }
+    jit_exit_reason = JitExitReason::ApicWriteBail;
+}
+
 #[no_mangle]
 #[cfg(feature = "profiler")]
 pub fn report_safe_read_jit_slow(address: u32, entry: i32) {
@@ -3528,22 +3671,17 @@ static mut jit_paging_scratch_buffer: ScratchBuffer = ScratchBuffer([0; 2 * 0x10
 pub unsafe fn safe_read_slow_jit(
     addr: i32,
     bitsize: i32,
-    eip_offset_in_page: i32,
     is_write: bool,
+    eip_offset_in_page_and_wasm_table_index: i32,
 ) -> i32 {
+    let wasm_table_index = (eip_offset_in_page_and_wasm_table_index >> 16) as u16;
+    let eip_offset_in_page = eip_offset_in_page_and_wasm_table_index & 0xFFFF;
     dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
-    if is_write && Page::page_of(*instruction_pointer as u32) == Page::page_of(addr as u32) {
-        // XXX: Check based on virtual address
-        dbg_log!(
-            "SMC (rmw): bits={} eip={:x} writeaddr={:x}",
-            bitsize,
-            (*instruction_pointer & !0xFFF | eip_offset_in_page) as u32,
-            addr as u32
-        );
-    }
+    dbg_assert!(u32::from(wasm_table_index) < jit::WASM_TABLE_SIZE);
+
     let crosses_page = (addr & 0xFFF) + bitsize / 8 > 0x1000;
     let addr_low = match if is_write {
-        translate_address_write_jit_and_can_skip_dirty(addr).map(|x| x.0)
+        translate_address_write_jit(addr, wasm_table_index)
     }
     else {
         translate_address_read_jit(addr)
@@ -3557,7 +3695,7 @@ pub unsafe fn safe_read_slow_jit(
     if crosses_page {
         let boundary_addr = (addr | 0xFFF) + 1;
         let addr_high = match if is_write {
-            translate_address_write_jit_and_can_skip_dirty(boundary_addr).map(|x| x.0)
+            translate_address_write_jit(boundary_addr, wasm_table_index)
         }
         else {
             translate_address_read_jit(boundary_addr)
@@ -3584,6 +3722,14 @@ pub unsafe fn safe_read_slow_jit(
         ((scratch as i32) ^ addr) & !0xFFF
     }
     else if memory::in_mapped_range(addr_low) {
+        if is_write
+            && *flags & FLAG_INTERRUPT != 0
+            && memory::in_apic_or_ioapic_mmio_range(addr_low)
+        {
+            jit_apic_write_bail(eip_offset_in_page);
+            return 1;
+        }
+
         let scratch = &raw mut jit_paging_scratch_buffer.0[0];
 
         match bitsize {
@@ -3621,28 +3767,28 @@ pub unsafe fn safe_read_slow_jit(
 
 #[no_mangle]
 pub unsafe fn safe_read8_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 8, eip, false)
+    safe_read_slow_jit(addr, 8, false, eip)
 }
 #[no_mangle]
 pub unsafe fn safe_read16_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 16, eip, false)
+    safe_read_slow_jit(addr, 16, false, eip)
 }
 #[no_mangle]
 pub unsafe fn safe_read32s_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 32, eip, false)
+    safe_read_slow_jit(addr, 32, false, eip)
 }
 #[no_mangle]
 pub unsafe fn safe_read64s_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 64, eip, false)
+    safe_read_slow_jit(addr, 64, false, eip)
 }
 #[no_mangle]
 pub unsafe fn safe_read128s_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 128, eip, false)
+    safe_read_slow_jit(addr, 128, false, eip)
 }
 
 #[no_mangle]
 pub unsafe fn get_phys_eip_slow_jit(addr: i32) -> i32 {
-    match translate_address_read_jit(addr) {
+    match translate_address_fetch_jit(addr) {
         Err(()) => 1,
         Ok(addr_low) => {
             dbg_assert!(!memory::in_mapped_range(addr_low as u32)); // same assumption as in read_imm8
@@ -3652,20 +3798,34 @@ pub unsafe fn get_phys_eip_slow_jit(addr: i32) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe fn safe_read_write8_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 8, eip, true)
+pub unsafe fn safe_read_write8_slow_jit(addr: i32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_read_slow_jit(addr, 8, true, eip_and_wasm_table_index)
 }
 #[no_mangle]
-pub unsafe fn safe_read_write16_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 16, eip, true)
+pub unsafe fn safe_read_write16_slow_jit(addr: i32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_read_slow_jit(addr, 16, true, eip_and_wasm_table_index)
 }
 #[no_mangle]
-pub unsafe fn safe_read_write32s_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 32, eip, true)
+pub unsafe fn safe_read_write32s_slow_jit(addr: i32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_read_slow_jit(addr, 32, true, eip_and_wasm_table_index)
 }
 #[no_mangle]
-pub unsafe fn safe_read_write64_slow_jit(addr: i32, eip: i32) -> i32 {
-    safe_read_slow_jit(addr, 64, eip, true)
+pub unsafe fn safe_read_write64_slow_jit(addr: i32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_read_slow_jit(addr, 64, true, eip_and_wasm_table_index)
+}
+
+#[no_mangle]
+pub unsafe fn readable_or_pagefault_jit(addr: i32, size: i32, eip_offset_in_page: i32) -> i32 {
+    dbg_assert!(size > 0 && size < 0x1000);
+    dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
+    let crosses_page = (addr & 0xFFF) + size > 0x1000;
+    if translate_address_read_jit(addr).is_err()
+        || crosses_page && translate_address_read_jit((addr | 0xFFF) + 1).is_err()
+    {
+        *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
+        return 1;
+    }
+    0
 }
 
 pub unsafe fn safe_write_slow_jit(
@@ -3673,22 +3833,15 @@ pub unsafe fn safe_write_slow_jit(
     bitsize: i32,
     value_low: u64,
     value_high: u64,
-    eip_offset_in_page: i32,
+    eip_offset_in_page_and_wasm_table_index: i32,
 ) -> i32 {
+    let wasm_table_index = (eip_offset_in_page_and_wasm_table_index >> 16) as u16;
+    let eip_offset_in_page = eip_offset_in_page_and_wasm_table_index & 0xFFFF;
     dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
-    if Page::page_of(*instruction_pointer as u32) == Page::page_of(addr as u32) {
-        // XXX: Check based on virtual address
-        dbg_log!(
-            "SMC: bits={} eip={:x} writeaddr={:x} value={:x}",
-            bitsize,
-            (*instruction_pointer & !0xFFF | eip_offset_in_page) as u32,
-            addr as u32,
-            value_low,
-        );
-    }
+    dbg_assert!(u32::from(wasm_table_index) < jit::WASM_TABLE_SIZE);
+
     let crosses_page = (addr & 0xFFF) + bitsize / 8 > 0x1000;
-    let (addr_low, can_skip_dirty_page) = match translate_address_write_jit_and_can_skip_dirty(addr)
-    {
+    let addr_low = match translate_address_write_jit(addr, wasm_table_index) {
         Err(()) => {
             *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
             return 1;
@@ -3696,14 +3849,13 @@ pub unsafe fn safe_write_slow_jit(
         Ok(x) => x,
     };
     if crosses_page {
-        let (addr_high, _) =
-            match translate_address_write_jit_and_can_skip_dirty((addr | 0xFFF) + 1) {
-                Err(()) => {
-                    *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
-                    return 1;
-                },
-                Ok(x) => x,
-            };
+        let addr_high = match translate_address_write_jit((addr | 0xFFF) + 1, wasm_table_index) {
+            Err(()) => {
+                *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
+                return 1;
+            },
+            Ok(x) => x,
+        };
         // TODO: Could check if virtual pages point to consecutive physical and go to fast path
 
         // do write, return dummy pointer for fast path to write into
@@ -3736,6 +3888,11 @@ pub unsafe fn safe_write_slow_jit(
         ((scratch as i32) ^ addr) & !0xFFF
     }
     else if memory::in_mapped_range(addr_low) {
+        if *flags & FLAG_INTERRUPT != 0 && memory::in_apic_or_ioapic_mmio_range(addr_low) {
+            jit_apic_write_bail(eip_offset_in_page);
+            return 1;
+        }
+
         match bitsize {
             128 => memory::mmap_write128(addr_low, value_low, value_high),
             64 => memory::mmap_write64(addr_low, value_low),
@@ -3752,37 +3909,78 @@ pub unsafe fn safe_write_slow_jit(
         ((scratch as i32) ^ addr) & !0xFFF
     }
     else {
-        if !can_skip_dirty_page {
-            jit::jit_dirty_page(Page::page_of(addr_low));
-        }
         ((addr_low as i32 + memory::mem8 as i32) ^ addr) & !0xFFF
     }
 }
 
 #[no_mangle]
-pub unsafe fn safe_write8_slow_jit(addr: i32, value: u32, eip_offset_in_page: i32) -> i32 {
-    safe_write_slow_jit(addr, 8, value as u64, 0, eip_offset_in_page)
+pub unsafe fn safe_write8_slow_jit(addr: i32, value: u32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_write_slow_jit(addr, 8, value as u64, 0, eip_and_wasm_table_index)
 }
 #[no_mangle]
-pub unsafe fn safe_write16_slow_jit(addr: i32, value: u32, eip_offset_in_page: i32) -> i32 {
-    safe_write_slow_jit(addr, 16, value as u64, 0, eip_offset_in_page)
+pub unsafe fn safe_write16_slow_jit(addr: i32, value: u32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_write_slow_jit(addr, 16, value as u64, 0, eip_and_wasm_table_index)
 }
 #[no_mangle]
-pub unsafe fn safe_write32_slow_jit(addr: i32, value: u32, eip_offset_in_page: i32) -> i32 {
-    safe_write_slow_jit(addr, 32, value as u64, 0, eip_offset_in_page)
+pub unsafe fn safe_write32_slow_jit(addr: i32, value: u32, eip_and_wasm_table_index: i32) -> i32 {
+    safe_write_slow_jit(addr, 32, value as u64, 0, eip_and_wasm_table_index)
 }
 #[no_mangle]
-pub unsafe fn safe_write64_slow_jit(addr: i32, value: u64, eip_offset_in_page: i32) -> i32 {
-    safe_write_slow_jit(addr, 64, value, 0, eip_offset_in_page)
+pub unsafe fn safe_write64_slow_jit(addr: i32, value: u64, eip_and_wasm_table_index: i32) -> i32 {
+    safe_write_slow_jit(addr, 64, value, 0, eip_and_wasm_table_index)
 }
 #[no_mangle]
 pub unsafe fn safe_write128_slow_jit(
     addr: i32,
     low: u64,
     high: u64,
-    eip_offset_in_page: i32,
+    eip_and_wasm_table_index: i32,
 ) -> i32 {
-    safe_write_slow_jit(addr, 128, low, high, eip_offset_in_page)
+    safe_write_slow_jit(addr, 128, low, high, eip_and_wasm_table_index)
+}
+
+#[no_mangle]
+pub unsafe fn writable_or_pagefault_jit(
+    addr: i32,
+    size: i32,
+    eip_offset_in_page_and_wasm_table_index: i32,
+) -> i32 {
+    let wasm_table_index = (eip_offset_in_page_and_wasm_table_index >> 16) as u16;
+    let eip_offset_in_page = eip_offset_in_page_and_wasm_table_index & 0xFFFF;
+    dbg_assert!(size > 0 && size < 0x1000);
+    dbg_assert!(eip_offset_in_page >= 0 && eip_offset_in_page < 0x1000);
+    dbg_assert!(u32::from(wasm_table_index) < jit::WASM_TABLE_SIZE);
+    let crosses_page = (addr & 0xFFF) + size > 0x1000;
+
+    match translate_address_write_jit(addr, wasm_table_index) {
+        Err(()) => {
+            *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
+            return 1;
+        },
+        Ok(addr) if *flags & FLAG_INTERRUPT != 0 && memory::in_apic_or_ioapic_mmio_range(addr) => {
+            jit_apic_write_bail(eip_offset_in_page);
+            return 1;
+        },
+        Ok(_) => {},
+    };
+
+    if crosses_page {
+        match translate_address_write_jit((addr | 0xFFF) + 1, wasm_table_index) {
+            Err(()) => {
+                *instruction_pointer = *instruction_pointer & !0xFFF | eip_offset_in_page;
+                return 1;
+            },
+            Ok(addr)
+                if *flags & FLAG_INTERRUPT != 0 && memory::in_apic_or_ioapic_mmio_range(addr) =>
+            {
+                jit_apic_write_bail(eip_offset_in_page);
+                return 1;
+            },
+            Ok(_) => {},
+        }
+    };
+
+    0
 }
 
 pub unsafe fn safe_write8(addr: i32, value: i32) -> OrPageFault<()> {
@@ -4010,7 +4208,12 @@ pub unsafe fn read_mmx32s(r: i32) -> i32 { (*fpu_st.offset(r as isize)).mantissa
 
 pub unsafe fn read_mmx64s(r: i32) -> u64 { (*fpu_st.offset(r as isize)).mantissa }
 
-pub unsafe fn write_mmx_reg64(r: i32, data: u64) { (*fpu_st.offset(r as isize)).mantissa = data; }
+pub unsafe fn write_mmx_reg64(r: i32, data: u64) {
+    *fpu_st.offset(r as isize) = softfloat::F80 {
+        mantissa: data,
+        sign_exponent: 0xFFFF,
+    };
+}
 
 pub unsafe fn read_xmm_f32(r: i32) -> f32 { return (*reg_xmm.offset(r as isize)).f32[0]; }
 
@@ -4041,6 +4244,7 @@ pub unsafe fn write_xmm128_2(r: i32, i0: u64, i1: u64) {
 pub unsafe fn write_xmm_reg128(r: i32, data: reg128) { *reg_xmm.offset(r as isize) = data; }
 
 /// Set the fpu tag word to valid and the top-of-stack to 0 on mmx instructions
+#[no_mangle]
 pub fn transition_fpu_to_mmx() {
     unsafe {
         fpu_set_tag_word(0);
@@ -4424,6 +4628,19 @@ pub unsafe fn handle_irqs() {
     }
 }
 
+pub unsafe fn handle_irqs_not_in_jit() {
+    #[cfg(debug_assertions)]
+    if in_jit && *flags & FLAG_INTERRUPT != 0 {
+        // NOTE: this assertion can be hit:
+        // - block boundary memory writes, e.g. fpu, rep string (false positive)
+        // - cross-page write
+        dbg_assert!(pic::pic_acknowledge_irq().is_none());
+        dbg_assert!(apic::acknowledge_irq().is_none());
+    }
+
+    handle_irqs();
+}
+
 unsafe fn pic_call_irq(interrupt_nr: u8) {
     *previous_ip = *instruction_pointer; // XXX: What if called after instruction (port IO)
     if *in_hlt {
@@ -4492,7 +4709,7 @@ pub fn io_port_write32(port: i32, value: i32) { unsafe { js::io_port_write32(por
 #[no_mangle]
 #[cfg(debug_assertions)]
 pub unsafe fn check_page_switch(block_addr: u32, next_block_addr: u32) {
-    let x = translate_address_read_jit(*instruction_pointer);
+    let x = translate_address_fetch_jit(*instruction_pointer);
     if x != Ok(next_block_addr) {
         dbg_log!(
             "page switch from={:x} to={:x} prev_eip={:x} eip={:x} phys_eip={:x}",
@@ -4554,7 +4771,6 @@ pub unsafe fn reset_cpu() {
     *gdtr_size = 0;
     *gdtr_offset = 0;
 
-    *page_fault = false;
     *cr = 1 << 30 | 1 << 29 | 1 << 4;
     *cr.offset(2) = 0;
     *cr.offset(3) = 0;
@@ -4582,6 +4798,9 @@ pub unsafe fn reset_cpu() {
     *last_result = 0;
     *last_op1 = 0;
     *last_op_size = 0;
+
+    *pat = 0x0007_0406_0007_0406;
+    *efer = 0;
 
     set_tsc(0, 0);
 

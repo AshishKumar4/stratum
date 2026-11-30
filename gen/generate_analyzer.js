@@ -101,19 +101,19 @@ function gen_instruction_body(encodings, size)
     const encoding = encodings[0];
 
     let has_66 = [];
-    let has_F2 = [];
-    let has_F3 = [];
+    let has_f2 = [];
+    let has_f3 = [];
     let no_prefix = [];
 
     for(let e of encodings)
     {
         if((e.opcode >>> 16) === 0x66) has_66.push(e);
-        else if((e.opcode >>> 8 & 0xFF) === 0xF2 || (e.opcode >>> 16) === 0xF2) has_F2.push(e);
-        else if((e.opcode >>> 8 & 0xFF) === 0xF3 || (e.opcode >>> 16) === 0xF3) has_F3.push(e);
+        else if((e.opcode >>> 8 & 0xFF) === 0xF2 || (e.opcode >>> 16) === 0xF2) has_f2.push(e);
+        else if((e.opcode >>> 8 & 0xFF) === 0xF3 || (e.opcode >>> 16) === 0xF3) has_f3.push(e);
         else no_prefix.push(e);
     }
 
-    if(has_F2.length || has_F3.length)
+    if(has_f2.length || has_f3.length)
     {
         assert((encoding.opcode & 0xFF0000) === 0 || (encoding.opcode & 0xFF00) === 0x0F00);
     }
@@ -130,7 +130,7 @@ function gen_instruction_body(encodings, size)
         code.push("let modrm_byte = cpu.read_imm8();");
     }
 
-    if(has_66.length || has_F2.length || has_F3.length)
+    if(has_66.length || has_f2.length || has_f3.length)
     {
         const if_blocks = [];
 
@@ -138,12 +138,12 @@ function gen_instruction_body(encodings, size)
             const body = gen_instruction_body_after_prefix(has_66, size);
             if_blocks.push({ condition: "cpu.prefixes & prefix::PREFIX_66 != 0", body, });
         }
-        if(has_F2.length) {
-            const body = gen_instruction_body_after_prefix(has_F2, size);
+        if(has_f2.length) {
+            const body = gen_instruction_body_after_prefix(has_f2, size);
             if_blocks.push({ condition: "cpu.prefixes & prefix::PREFIX_F2 != 0", body, });
         }
-        if(has_F3.length) {
-            const body = gen_instruction_body_after_prefix(has_F3, size);
+        if(has_f3.length) {
+            const body = gen_instruction_body_after_prefix(has_f3, size);
             if_blocks.push({ condition: "cpu.prefixes & prefix::PREFIX_F3 != 0", body, });
         }
 
@@ -220,10 +220,16 @@ function gen_instruction_body_after_fixed_g(encoding, size)
     const imm_read = gen_read_imm_call(encoding, size);
     const instruction_postfix = [];
 
-    if(encoding.custom_sti) {
-        instruction_postfix.push("analysis.ty = analysis::AnalysisType::STI;");
+    if(encoding.inhibits_interrupts)
+    {
+        instruction_postfix.push(
+            encoding.e ?
+                "analysis.inhibits_interrupts = modrm_byte >> 3 & 7 == crate::regs::SS as u8;" :
+                "analysis.inhibits_interrupts = true;"
+        );
     }
-    else if(
+
+    if(
         encoding.block_boundary &&
         // jump_offset_imm: Is a block boundary, but gets a different type (Jump) below
         !encoding.jump_offset_imm || (!encoding.custom && encoding.e))

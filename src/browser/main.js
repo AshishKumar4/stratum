@@ -356,6 +356,16 @@ function onload()
             name: "MS-DOS 4",
         },
         {
+            id: "drdos",
+            hda: {
+                url: host + "drdos9_boot16_en.img",
+                size: 125829120,
+                async: false,
+            },
+            name: "DR DOS 9.0",
+            homepage: "https://www.dr-dos.com/",
+        },
+        {
             id: "freedos",
             fda: {
                 url: host + "freedos722.img",
@@ -369,7 +379,7 @@ function onload()
                 url: host + "doof-1440.img",
                 size: 1474560,
             },
-            name: "Doom On One Floppy",
+            name: "DOOF",
             homepage: "https://github.com/fragglet/squashware",
         },
         {
@@ -461,6 +471,25 @@ function onload()
                 async: false,
             },
             name: "Oberon",
+        },
+        {
+            id: "gentleos16",
+            fda: {
+                url: host + "gentleos16-fd1440.img",
+                size: 1474560,
+            },
+            name: "GentleOS/16",
+            homepage: "https://github.com/luke8086/gentleos",
+        },
+        {
+            id: "gentleos32",
+            hda: {
+                url: host + "gentleos32-disk.img",
+                size: 8388608,
+                async: false,
+            },
+            name: "GentleOS/32",
+            homepage: "https://github.com/luke8086/gentleos32",
         },
         {
             id: "windows1",
@@ -660,16 +689,6 @@ function onload()
             name: "OpenBSD",
         },
         {
-            id: "sortix",
-            cdrom: {
-                url: host + "sortix-1.0-i686.iso",
-                size: 71075840,
-                async: false,
-            },
-            memory_size: 512 * 1024 * 1024,
-            name: "Sortix",
-        },
-        {
             id: "openbsd-boot",
             hda: {
                 url: host + "openbsd/.img",
@@ -680,7 +699,7 @@ function onload()
             },
             memory_size: 256 * 1024 * 1024,
             name: "OpenBSD",
-            //acpi: true, // doesn't seem to work
+            acpi: true,
         },
         {
             id: "netbsd",
@@ -695,18 +714,29 @@ function onload()
             name: "NetBSD",
         },
         {
+            id: "sortix",
+            cdrom: {
+                url: host + "sortix-1.0-i686.iso",
+                size: 71075840,
+                async: false,
+            },
+            memory_size: 512 * 1024 * 1024,
+            name: "Sortix",
+        },
+        {
             id: "crazierl",
             multiboot: {
-                url: host + "crazierl-elf.img",
-                size: 896592,
+                url: host + "crazierl-elf-2026.img",
+                size: 919492,
                 async: false,
             },
             initrd: {
-                url: host + "crazierl-initrd.img",
-                size: 18448316,
+                url: host + "crazierl-initrd-2026.img",
+                size: 20960021,
                 async: false,
             },
             acpi: true,
+            net_device_type: "virtio",
             cmdline: "kernel /libexec/ld-elf32.so.1",
             memory_size: 128 * 1024 * 1024,
             name: "Crazierl",
@@ -960,18 +990,8 @@ function onload()
         {
             id: "windows95",
             memory_size: 64 * 1024 * 1024,
-            // old image:
-            //memory_size: 32 * 1024 * 1024,
-            //hda: {
-            //    url: host + "w95/.img",
-            //    size: 242049024,
-            //    async: true,
-            //    fixed_chunk_size: 256 * 1024,
-            //    use_parts: true,
-            //},
-            //state: { url: host + "windows95_state.bin.zst" },
             hda: {
-                url: host + "windows95-v2/.img",
+                url: host + "windows95-v3/.img",
                 size: 471859200,
                 async: true,
                 fixed_chunk_size: 256 * 1024,
@@ -983,7 +1003,7 @@ function onload()
             id: "windows95-boot",
             memory_size: 64 * 1024 * 1024,
             hda: {
-                url: host + "windows95-v2/.img",
+                url: host + "windows95-v3/.img",
                 size: 471859200,
                 async: true,
                 fixed_chunk_size: 256 * 1024,
@@ -1052,6 +1072,19 @@ function onload()
             },
             name: "Sanos",
             homepage: "http://www.jbox.dk/sanos/",
+        },
+        {
+            id: "386bsd",
+            memory_size: 64 * 1024 * 1024,
+            hda: {
+                url: host + "386bsd/.img",
+                size: 536870912,
+                async: true,
+                fixed_chunk_size: 1024 * 1024,
+                use_parts: true,
+            },
+            name: "386BSD",
+            homepage: "https://en.wikipedia.org/wiki/386BSD",
         },
         {
             id: "freebsd",
@@ -1129,6 +1162,15 @@ function onload()
             homepage: "http://www.sebastianmihai.com/snowdrop/",
         },
         {
+            id: "cpm386",
+            fda: {
+                url: host + "cpm386.img",
+                size: 1440 * 1024,
+            },
+            name: "CP/M-386",
+            homepage: "https://github.com/johnsonjh/cpm386",
+        },
+        {
             id: "openwrt",
             hda: {
                 url: host + "openwrt-18.06.1-x86-legacy-combined-squashfs.img",
@@ -1144,6 +1186,19 @@ function onload()
                 size: 1474560,
             },
             name: "QNX 4.05",
+        },
+        {
+            id: "qnx6",
+            memory_size: 256 * 1024 * 1024,
+            hda: {
+                url: host + "qnx6-hd/.img",
+                size: 1073741824,
+                async: true,
+                fixed_chunk_size: 1024 * 1024,
+                use_parts: true,
+            },
+            name: "QNX 6.2.1",
+            homepage: "https://en.wikipedia.org/wiki/QNX",
         },
         {
             id: "9front",
@@ -1185,6 +1240,19 @@ function onload()
             name: "9legacy",
             homepage: "http://www.9legacy.org/",
             //net_device_type: "none",
+        },
+        {
+            id: "plan9",
+            memory_size: 256 * 1024 * 1024,
+            hda: {
+                url: host + "plan9-4th-edition/.img",
+                size: 2147483648,
+                async: true,
+                fixed_chunk_size: 512 * 1024,
+                use_parts: true,
+            },
+            name: "Plan 9",
+            homepage: "https://9p.io/plan9/",
         },
         {
             id: "mobius",
@@ -1773,6 +1841,14 @@ function onload()
     if(query_args.has("boot_order")) $("boot_order").value = query_args.get("boot_order");
     if(query_args.has("net_device_type")) $("net_device_type").value = query_args.get("net_device_type");
     if(query_args.has("mtu")) $("mtu").value = query_args.get("mtu");
+    if(query_args.has("modem")) $("modem").value = query_args.get("modem");
+
+    $("mtu_ui").style.display = $("net_device_type").value === "virtio" ? "table-row" : "none";
+    $("net_device_type").onchange = function()
+    {
+        $("mtu_ui").style.display = $("net_device_type").value === "virtio" ? "table-row" : "none";
+        $("net_device_type").blur();
+    };
 
     for(const dev of ["fda", "fdb"])
     {
@@ -1786,11 +1862,11 @@ function onload()
             select.id = dev + "_empty_size";
             for(const n_sect of [320, 360, 400, 640, 720, 800, 1440, 2400, 2880, 3444, 5760, 7680])
             {
-                const n_bytes = n_sect * 512, kB = 1024, MB = kB * 1000;
+                const n_bytes = n_sect * 512, kb = 1024, MB = kb * 1000;
                 const option = document.createElement("option");
                 if(n_bytes < MB)
                 {
-                    option.textContent = (n_bytes / kB) + " kB";
+                    option.textContent = (n_bytes / kb) + " kB";
                 }
                 else
                 {
@@ -2075,6 +2151,7 @@ function start_emulation(profile, query_args)
         settings.vga_memory_size = profile.vga_memory_size;
         settings.boot_order = profile.boot_order;
         settings.net_device_type = profile.net_device_type;
+        settings.modem = profile.modem;
 
         if(!DEBUG && profile.homepage)
         {
@@ -2181,6 +2258,15 @@ function start_emulation(profile, query_args)
         settings.relay_url = query_args.get("relay_url");
         settings.disable_jit = bool_arg(query_args.get("disable_jit"));
         settings.disable_audio = bool_arg(query_args.get("mute"));
+
+        if(query_args.has("modem"))
+        {
+            const modem = parseInt(query_args.get("modem"), 10);
+            if(!Number.isNaN(modem) && modem >= 0 && modem < 4)
+            {
+                settings.modem = {uart: modem};
+            }
+        }
     }
 
     if(!settings.relay_url)
@@ -2339,6 +2425,12 @@ function start_emulation(profile, query_args)
         }
         if(settings.mtu !== DEFAULT_MTU) new_query_args.set("mtu", settings.mtu.toString());
 
+        const modem = parseInt($("modem").value, 10);
+        if(!Number.isNaN(modem) && modem >= 0 && modem < 4)
+        {
+            settings.modem = {uart: modem};
+            new_query_args.set("modem", modem.toString());
+        }
     }
 
     if(!query_args)
@@ -2358,6 +2450,7 @@ function start_emulation(profile, query_args)
             cors_proxy: settings.cors_proxy,
             mtu: settings.mtu
         },
+        modem: settings.modem,
         autostart: true,
 
         memory_size: settings.memory_size,
@@ -2514,9 +2607,9 @@ function init_ui(profile, settings, emulator)
     $("exit").onclick = function()
     {
         emulator.destroy();
-        const url = new URL(location.href);
-        url.searchParams.delete("profile");
-        location.href = url.pathname + url.search;
+        const params = new URLSearchParams(location.search);
+        params.delete("profile");
+        location.href = location.pathname + format_query_args(params);
     };
 
     $("lock_mouse").onclick = function()
@@ -2662,6 +2755,7 @@ function init_ui(profile, settings, emulator)
     var last_instr_counter = 0;
     var interval = null;
     var os_uses_mouse = false;
+    var os_uses_absolute_mouse = false;
     var total_instructions = 0;
 
     function update_info()
@@ -2807,6 +2901,11 @@ function init_ui(profile, settings, emulator)
     {
         os_uses_mouse = is_enabled;
         $("info_mouse_enabled").textContent = is_enabled ? "Yes" : "No";
+    });
+
+    emulator.add_listener("vmware-absolute-mouse", function(is_enabled)
+    {
+        os_uses_absolute_mouse = is_enabled;
     });
 
     emulator.add_listener("screen-set-size", function(args)
@@ -3197,7 +3296,11 @@ function init_ui(profile, settings, emulator)
             emulator.speaker_adapter.audio_context.resume();
         }
 
-        if(mouse_is_enabled && os_uses_mouse)
+        // No need to lock the mouse if the guest tracks the host cursor
+        // through the absolute pointing device. The "Lock mouse" button can
+        // still be used, e.g. for games (movement is then sent as relative
+        // deltas).
+        if(mouse_is_enabled && os_uses_mouse && !os_uses_absolute_mouse)
         {
             emulator.lock_mouse();
         }
@@ -3397,11 +3500,24 @@ function onpopstate(e)
     location.reload();
 }
 
+function format_query_args(params)
+{
+    const entries = Array.from(params.entries());
+    if(entries.length)
+    {
+        return "?" + entries.map(([key, value]) => key + "=" + value.replace(/[?&=#+]/g, encodeURIComponent)).join("&");
+    }
+    else
+    {
+        return "";
+    }
+}
+
 function push_state(params)
 {
     if(window.history.pushState)
     {
-        let search = "?" + Array.from(params.entries()).map(([key, value]) => key + "=" + value.replace(/[?&=#+]/g, encodeURIComponent)).join("&");
+        const search = format_query_args(params);
         window.history.pushState({ search }, "", search);
     }
 }

@@ -15,8 +15,10 @@ import { KeyboardAdapter } from "./keyboard.js";
 import { MouseAdapter } from "./mouse.js";
 import { ScreenAdapter } from "./screen.js";
 import { DummyScreenAdapter } from "./dummy_screen.js";
+import { ANSIScreenAdapter } from "./ansi_screen.js";
 import { SerialAdapter, VirtioConsoleAdapter, SerialAdapterXtermJS, VirtioConsoleAdapterXtermJS } from "./serial.js";
 import { InBrowserNetworkAdapter } from "./inbrowser_network.js";
+import { Modem } from "./modem.js";
 
 import { MemoryFileStorage, ServerFileStorageWrapper } from "./filestorage.js";
 import { SyncBuffer, buffer_from_object } from "../buffer.js";
@@ -214,6 +216,23 @@ V86.prototype.continue_init = async function(emulator, options)
         options.fda ? BOOT_ORDER_FD_FIRST :
         options.hda ? BOOT_ORDER_HD_FIRST : BOOT_ORDER_CD_FIRST;
 
+    if(options.modem)
+    {
+        settings.modem = options.modem;
+        switch(options.modem.uart)
+        {
+            case 1:
+                options.uart1 = true;
+                break;
+            case 2:
+                options.uart2 = true;
+                break;
+            case 3:
+                options.uart3 = true;
+                break;
+        }
+    }
+
     settings.acpi = options.acpi;
     settings.ahci_disk_size = options.ahci_disk_size;
     settings.disable_jit = options.disable_jit;
@@ -226,11 +245,13 @@ V86.prototype.continue_init = async function(emulator, options)
     settings.logical_memory_size = options.logical_memory_size || settings.memory_size;
     settings.boot_order = boot_order;
     settings.fastboot = options.fastboot || false;
+    settings.bootmenu = options.bootmenu || false;
     settings.fda = undefined;
     settings.fdb = undefined;
     settings.uart1 = options.uart1;
     settings.uart2 = options.uart2;
     settings.uart3 = options.uart3;
+    settings.parallel1 = options.parallel1;
     settings.cmdline = options.cmdline;
     settings.preserve_mac_from_state_image = options.preserve_mac_from_state_image;
     settings.mac_address_translation = options.mac_address_translation;
@@ -263,9 +284,7 @@ V86.prototype.continue_init = async function(emulator, options)
 
     // Enable unconditionally, so that state images don't miss hardware
     // TODO: Should be properly fixed in restore_state
-    // type: "none" skips network PCI device registration entirely —
-    // no NE2K, no virtio, no PCI slot.  Guest OS sees no NIC.
-    settings.net_device = options.net_device || { type: "ne2k" };
+    settings.net_device = Object.assign({ type: "ne2k" }, options.net_device);
 
     const screen_options = options.screen || {};
     if(options.screen_container)
@@ -282,9 +301,27 @@ V86.prototype.continue_init = async function(emulator, options)
         this.mouse_adapter = new MouseAdapter(this.bus, screen_options.container);
     }
 
+    // Pointer lock is not needed while the guest uses absolute pointer
+    // positions (the guest cursor follows the host cursor), so release it
+    // when the guest driver enables absolute positioning
+    this.absolute_pointer_enabled = false;
+    this.bus.register("vmware-absolute-mouse", function(enabled)
+    {
+        if(enabled && !this.absolute_pointer_enabled &&
+            typeof document !== "undefined" && document.pointerLockElement)
+        {
+            document.exitPointerLock();
+        }
+        this.absolute_pointer_enabled = enabled;
+    }, this);
+
     if(screen_options.container)
     {
         this.screen_adapter = new ScreenAdapter(screen_options, () => this.v86.cpu.devices.vga && this.v86.cpu.devices.vga.screen_fill_buffer());
+    }
+    else if(screen_options.ansi)
+    {
+        this.screen_adapter = new ANSIScreenAdapter(screen_options);
     }
     else
     {
@@ -328,6 +365,11 @@ V86.prototype.continue_init = async function(emulator, options)
     else if(virtio_console_settings?.type === "textarea")
     {
         this.virtio_console_adapter = new VirtioConsoleAdapter(virtio_console_settings.container, this.bus);
+    }
+
+    if(settings.modem)
+    {
+        this.modem = new Modem(this.bus, settings.modem);
     }
 
     if(!options.disable_speaker)
@@ -606,7 +648,22 @@ V86.prototype.continue_init = async function(emulator, options)
         this.serial_adapter && this.serial_adapter.show && this.serial_adapter.show();
         this.virtio_console_adapter && this.virtio_console_adapter.show && this.virtio_console_adapter.show();
 
+        if(!settings.initial_state)
+        {
+            // ide needs to read the mbr to calculate the device geometry
+            if(settings.hda)
+            {
+                await new Promise(resolve => settings.hda.get_and_cache(0, 512, resolve));
+            }
+            if(settings.hdb)
+            {
+                await new Promise(resolve => settings.hdb.get_and_cache(0, 512, resolve));
+            }
+        }
+
         this.v86.init(settings);
+
+        this.modem && this.modem.initialize();
 
         if(settings.initial_state)
         {
@@ -806,6 +863,7 @@ V86.prototype.destroy = async function()
     this.serial_adapter && this.serial_adapter.destroy();
     this.speaker_adapter && this.speaker_adapter.destroy();
     this.virtio_console_adapter && this.virtio_console_adapter.destroy();
+    this.modem && this.modem.destroy();
 };
 
 /**
@@ -1165,6 +1223,7 @@ V86.prototype.mouse_set_enabled = function(enabled)
     if(this.mouse_adapter)
     {
         this.mouse_adapter.emu_enabled = enabled;
+        this.mouse_adapter.update_cursor();
     }
 };
 V86.prototype.mouse_set_status = V86.prototype.mouse_set_enabled;
@@ -1210,15 +1269,10 @@ V86.prototype.serial_send_bytes = function(serial, data)
 };
 
 /**
- * Set the modem status of a serial port.
- */
-V86.prototype.serial_set_modem_status = function(serial, status)
-{
-    this.bus.send("serial" + serial + "-modem-status-input", status);
-};
-
-/**
- * Set the carrier detect status of a serial port.
+ * Set or clear the data carrier detect (DCD) status of a serial port.
+ *
+ * @param {number} serial
+ * @param {boolean} status
  */
 V86.prototype.serial_set_carrier_detect = function(serial, status)
 {
@@ -1226,7 +1280,10 @@ V86.prototype.serial_set_carrier_detect = function(serial, status)
 };
 
 /**
- * Set the ring indicator status of a serial port.
+ * Set or clear the ring indicator (RING) status of a serial port.
+ *
+ * @param {number} serial
+ * @param {boolean} status
  */
 V86.prototype.serial_set_ring_indicator = function(serial, status)
 {
@@ -1234,7 +1291,10 @@ V86.prototype.serial_set_ring_indicator = function(serial, status)
 };
 
 /**
- * Set the data set ready status of a serial port.
+ * Set or clear the data set ready (DSR) status of a serial port.
+ *
+ * @param {number} serial
+ * @param {boolean} status
  */
 V86.prototype.serial_set_data_set_ready = function(serial, status)
 {
@@ -1242,7 +1302,10 @@ V86.prototype.serial_set_data_set_ready = function(serial, status)
 };
 
 /**
- * Set the clear to send status of a serial port.
+ * Set or clear the clear to send (CTS) status of a serial port.
+ *
+ * @param {number} serial
+ * @param {boolean} status
  */
 V86.prototype.serial_set_clear_to_send = function(serial, status)
 {

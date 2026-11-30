@@ -17,8 +17,6 @@ pub const flags: *mut i32 = 120 as *mut i32;
 
 pub const segment_access_bytes: *mut u8 = 512 as *mut u8; // TODO: reorder below segment_limits
 
-pub const page_fault: *mut bool = 540 as *mut bool;
-
 pub const apic_enabled: *mut bool = 548 as *mut bool;
 pub const acpi_enabled: *mut bool = 552 as *mut bool;
 
@@ -81,6 +79,8 @@ pub const tss_size_32: *mut bool = 1128 as *mut bool;
 pub const sse_scratch_register: *mut reg128 = 1136 as *mut reg128;
 
 pub const fpu_st: *mut F80 = 1152 as *mut F80;
+pub const efer: *mut u64 = 1280 as *mut u64;
+pub const pat: *mut u64 = 1288 as *mut u64;
 
 pub fn get_reg32_offset(r: u32) -> u32 {
     dbg_assert!(r < 8);
