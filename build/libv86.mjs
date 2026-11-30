@@ -16732,15 +16732,21 @@ CPU.prototype.video_memory_unsaved = function() {
 CPU.prototype.video_memory_mark_unsaved = function() {
   this.video_memory_unsaved().fill(65535);
 };
-CPU.prototype.video_memory_save_changed = function(store) {
+CPU.prototype.video_memory_save_changed = function(store, max_chunks) {
   const unsaved = this.video_memory_unsaved();
   const memory = this.devices.vga.svga_memory;
+  let saved = 0;
   for (let chunk = 0; chunk < unsaved.length; chunk++) {
     if (unsaved[chunk]) {
+      if (saved === max_chunks) {
+        return false;
+      }
       unsaved[chunk] = 0;
       store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE));
+      saved++;
     }
   }
+  return true;
 };
 CPU.prototype.video_memory_restore = function(load) {
   const unsaved = this.video_memory_unsaved();

@@ -465,23 +465,33 @@ CPU.prototype.video_memory_mark_unsaved = function()
 
 /**
  * Save the video memory that changed since the last call: store(chunk, bytes) for each 64 KiB
- * chunk, where bytes is valid until store returns.
+ * chunk, where bytes is valid until store returns. At most max_chunks are saved per call; the
+ * return value is false when more remain.
  *
  * @param {function(number, Uint8Array)} store
+ * @param {number} max_chunks
+ * @return {boolean}
  */
-CPU.prototype.video_memory_save_changed = function(store)
+CPU.prototype.video_memory_save_changed = function(store, max_chunks)
 {
     const unsaved = this.video_memory_unsaved();
     const memory = this.devices.vga.svga_memory;
+    let saved = 0;
 
     for(let chunk = 0; chunk < unsaved.length; chunk++)
     {
         if(unsaved[chunk])
         {
+            if(saved === max_chunks)
+            {
+                return false;
+            }
             unsaved[chunk] = 0;
             store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE));
+            saved++;
         }
     }
+    return true;
 };
 
 /**
