@@ -228,12 +228,6 @@ AHCIController.prototype.update_irq = function()
     }
 };
 
-/** True while a disk has not answered a command yet */
-AHCIController.prototype.is_busy = function()
-{
-    return this.ports.some(port => port.running);
-};
-
 AHCIController.prototype.get_state = function()
 {
     return [this.ghc, this.interrupt_status, this.ports.map(port => port.get_state())];
