@@ -76,6 +76,11 @@ const SLOT_DIRTY: u8 = 1 << 1;
 const SLOT_REFERENCED: u8 = 1 << 2;
 const SLOT_STALE: u8 = 1 << 3;
 
+/// A host takes this many extents to store before it has to make them durable
+/// (`ram_writes_synced`). Until then, eviction leaves extents with unsaved
+/// content where they are.
+const WRITES_PER_SYNC: u32 = 16;
+
 const NOT_RESIDENT: u16 = 0;
 
 /// Slot index plus one for every extent, or `NOT_RESIDENT`.
@@ -98,6 +103,7 @@ static mut FREE_SCAN: u32 = 0;
 static mut CLOCK_HAND: u32 = 0;
 static mut EPOCH: u32 = 1;
 static mut REFILL_REQUESTED: bool = false;
+static mut WRITES_SINCE_SYNC: u32 = 0;
 /// Depth of sections that cannot abandon the current instruction.
 static mut NO_RESTART: u32 = 0;
 /// True inside the main loop, where host addresses may be live.
@@ -263,7 +269,7 @@ unsafe fn allocate_slot(extent: u32) -> Option<u32> {
             return None;
         }
     }
-    else if FREE_SLOTS == 0 && evict(REFILL, false) == 0 {
+    else if FREE_SLOTS == 0 && evict(REFILL, false, false) == 0 {
         panic!("guest RAM pool exhausted inside one instruction");
     }
 
@@ -281,8 +287,10 @@ unsafe fn allocate_slot(extent: u32) -> Option<u32> {
 
 /// Free up to `count` slots. With `flush_tlb` false, only extents that no TLB
 /// entry maps and that were not touched since the last safe point are taken, so
-/// every live host address stays valid. Returns the number of slots freed.
-unsafe fn evict(count: u32, flush_tlb: bool) -> u32 {
+/// every live host address stays valid. With `within_write_budget`, extents with
+/// unsaved content are taken only while the host takes writes. Returns the
+/// number of slots freed.
+unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
     if flush_tlb {
         cpu::full_clear_tlb();
         STATS.tlb_flushes += 1;
@@ -324,8 +332,12 @@ unsafe fn evict(count: u32, flush_tlb: bool) -> u32 {
 
         let extent = SLOT_EXTENT[slot as usize];
         if flags & SLOT_DIRTY != 0 {
+            if within_write_budget && WRITES_SINCE_SYNC >= WRITES_PER_SYNC {
+                continue;
+            }
             ext::ram_store(extent, memory::mem8 as u32 + (slot << EXTENT_SHIFT));
             set_stored(extent);
+            WRITES_SINCE_SYNC += 1;
             STATS.evictions_written += 1;
         }
         for page in 0..PAGES_PER_EXTENT {
@@ -346,12 +358,22 @@ unsafe fn evict(count: u32, flush_tlb: bool) -> u32 {
 #[cold]
 unsafe fn refill() {
     let wanted = (RESERVE + REFILL).saturating_sub(FREE_SLOTS);
-    let freed = evict(wanted, false);
+    let freed = evict(wanted, false, true);
     if freed < wanted {
-        evict(wanted - freed, true);
+        evict(wanted - freed, true, true);
     }
     REFILL_REQUESTED = false;
 }
+
+/// The guest cannot continue until the host has made the extents durable that
+/// eviction gave it. The main loop returns to the host for that.
+pub unsafe fn host_sync_needed() -> bool {
+    OVERCOMMITTED && FREE_SLOTS <= RESERVE && WRITES_SINCE_SYNC >= WRITES_PER_SYNC
+}
+
+/// The host has made durable what it was given to store.
+#[no_mangle]
+pub unsafe fn ram_writes_synced() { WRITES_SINCE_SYNC = 0 }
 
 /// No host address is live here: the free list may be refilled and the TLB
 /// flushed for it.

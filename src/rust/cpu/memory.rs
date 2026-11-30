@@ -15,7 +15,7 @@ mod ext {
 use crate::cpu::apic;
 use crate::cpu::cpu::{
     handle_irqs_not_in_jit, reg128, APIC_MEM_ADDRESS, APIC_MEM_SIZE, IOAPIC_MEM_ADDRESS,
-    IOAPIC_MEM_SIZE,
+    IOAPIC_MEM_SIZE, count_work, DEVICE_ACCESS_WORK,
 };
 use crate::cpu::global_pointers::memory_size;
 use crate::cpu::ioapic;
@@ -104,7 +104,10 @@ pub fn read8(addr: u32) -> i32 {
             ioapic::read32((addr - IOAPIC_MEM_ADDRESS) & !3) as i32 >> 8 * (addr & 3) & 0xFF
         }
         else {
-            unsafe { ext::mmap_read8(addr) }
+            unsafe {
+                count_work(DEVICE_ACCESS_WORK);
+                ext::mmap_read8(addr)
+            }
         }
     }
     else {
@@ -147,7 +150,10 @@ pub fn read32s(addr: u32) -> i32 {
             ioapic::read32(addr - IOAPIC_MEM_ADDRESS) as i32
         }
         else {
-            unsafe { ext::mmap_read32(addr) }
+            unsafe {
+                count_work(DEVICE_ACCESS_WORK);
+                ext::mmap_read32(addr)
+            }
         }
     }
     else {
@@ -274,6 +280,7 @@ pub unsafe fn mmap_write8(addr: u32, value: i32) {
         *vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) = value as u8
     }
     else {
+        count_work(DEVICE_ACCESS_WORK);
         ext::mmap_write8(addr, value)
     }
 }
@@ -286,6 +293,7 @@ pub unsafe fn mmap_write16(addr: u32, value: i32) {
         )
     }
     else {
+        count_work(DEVICE_ACCESS_WORK);
         ext::mmap_write16(addr, value)
     }
 }
@@ -306,6 +314,7 @@ pub unsafe fn mmap_write32(addr: u32, value: i32) {
         handle_irqs_not_in_jit()
     }
     else {
+        count_work(DEVICE_ACCESS_WORK);
         ext::mmap_write32(addr, value)
     }
 }
@@ -318,6 +327,7 @@ pub unsafe fn mmap_write64(addr: u32, value: u64) {
         )
     }
     else {
+        count_work(DEVICE_ACCESS_WORK);
         ext::mmap_write64(addr, value as i32, (value >> 32) as i32)
     }
 }
@@ -334,6 +344,7 @@ pub unsafe fn mmap_write128(addr: u32, v0: u64, v1: u64) {
         )
     }
     else {
+        count_work(DEVICE_ACCESS_WORK);
         ext::mmap_write128(
             addr,
             v0 as i32,

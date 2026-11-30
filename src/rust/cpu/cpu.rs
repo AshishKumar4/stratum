@@ -3442,6 +3442,10 @@ unsafe fn run_main_loop() -> f64 {
     loop {
         do_many_cycles_native();
 
+        if ram::host_sync_needed() {
+            return 0.0;
+        }
+
         let now = js::microtick();
         let t = js::run_hardware_timers(*acpi_enabled, now);
         handle_irqs();
@@ -3468,6 +3472,7 @@ pub unsafe fn do_many_cycles_native() {
     let initial_instruction_counter = *instruction_counter;
     while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
         && !*in_hlt
+        && !ram::host_sync_needed()
     {
         ram::safe_point();
         cycle_internal();
@@ -4726,8 +4731,19 @@ unsafe fn device_lower_irq(i: u8) {
     handle_irqs()
 }
 
+/// A host that cannot read a clock while the cpu runs derives time from the instruction counter
+/// (options.microtick). Work that is one instruction but takes as long as many counts as many.
+#[inline]
+pub unsafe fn count_work(instructions: u32) {
+    *instruction_counter = (*instruction_counter).wrapping_add(instructions)
+}
+
+/// A call into a device costs about as much as this many instructions
+pub const DEVICE_ACCESS_WORK: u32 = 16;
+
 pub fn io_port_read8(port: i32) -> i32 {
     unsafe {
+        count_work(DEVICE_ACCESS_WORK);
         match port {
             0x20 => pic::port20_read() as i32,
             0x21 => pic::port21_read() as i32,
@@ -4739,11 +4755,22 @@ pub fn io_port_read8(port: i32) -> i32 {
         }
     }
 }
-pub fn io_port_read16(port: i32) -> i32 { unsafe { js::io_port_read16(port) } }
-pub fn io_port_read32(port: i32) -> i32 { unsafe { js::io_port_read32(port) } }
+pub fn io_port_read16(port: i32) -> i32 {
+    unsafe {
+        count_work(DEVICE_ACCESS_WORK);
+        js::io_port_read16(port)
+    }
+}
+pub fn io_port_read32(port: i32) -> i32 {
+    unsafe {
+        count_work(DEVICE_ACCESS_WORK);
+        js::io_port_read32(port)
+    }
+}
 
 pub fn io_port_write8(port: i32, value: i32) {
     unsafe {
+        count_work(DEVICE_ACCESS_WORK);
         match port {
             0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1 => {
                 match port {
@@ -4761,8 +4788,18 @@ pub fn io_port_write8(port: i32, value: i32) {
         }
     }
 }
-pub fn io_port_write16(port: i32, value: i32) { unsafe { js::io_port_write16(port, value) } }
-pub fn io_port_write32(port: i32, value: i32) { unsafe { js::io_port_write32(port, value) } }
+pub fn io_port_write16(port: i32, value: i32) {
+    unsafe {
+        count_work(DEVICE_ACCESS_WORK);
+        js::io_port_write16(port, value)
+    }
+}
+pub fn io_port_write32(port: i32, value: i32) {
+    unsafe {
+        count_work(DEVICE_ACCESS_WORK);
+        js::io_port_write32(port, value)
+    }
+}
 
 #[no_mangle]
 #[cfg(debug_assertions)]

@@ -645,6 +645,8 @@ CPU.prototype.wasm_patch = function()
     this.ram_take_dirty = get_import("ram_take_dirty");
     this.ram_dirty_list = get_import("ram_dirty_list");
     this.ram_stats = get_import("ram_stats");
+    // A host with a memory store calls this when the store has made durable what it was given
+    this.ram_writes_synced = get_import("ram_writes_synced");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");

@@ -15,7 +15,7 @@ use crate::cpu::cpu::{
     io_port_write8, read_reg16, read_reg32, safe_read16, safe_read32s, safe_read8, safe_write16,
     safe_write32, safe_write8, set_reg_asize, test_privileges_for_io, translate_address_read,
     translate_address_write_and_can_skip_dirty, writable_or_pagefault, write_reg16, write_reg32,
-    write_reg8, AL, AX, DX, EAX, ECX, EDI, ES, ESI, FLAG_DIRECTION,
+    write_reg8, AL, AX, DX, EAX, ECX, EDI, ES, ESI, FLAG_DIRECTION, count_work,
 };
 use crate::cpu::global_pointers::{flags, instruction_pointer, previous_ip};
 use crate::cpu::memory;
@@ -56,6 +56,9 @@ enum Rep {
 
 // We implement all string instructions here and rely on the inliner on doing its job of optimising
 // away anything known at compile time (check with `wasm-dis build/v86.wasm`)
+/// This many repetitions on the fast path take about as long as one instruction
+const REPETITIONS_PER_INSTRUCTION: u32 = 16;
+
 #[inline(always)]
 unsafe fn string_instruction(
     is_asize_32: bool,
@@ -376,6 +379,9 @@ unsafe fn string_instruction(
 
         dbg_assert!(i <= count);
         count -= i;
+
+        // A repeated instruction is one instruction for the counter (see cpu::count_work)
+        count_work(i / REPETITIONS_PER_INSTRUCTION);
 
         if !rep_cmp_finished && count != 0 {
             // go back to the current instruction, since this loop just handles a single page
