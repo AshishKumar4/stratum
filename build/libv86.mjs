@@ -1,12 +1,18 @@
+var __defProp = Object.defineProperty;
 var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {
   get: (a, b) => (typeof require !== "undefined" ? require : a)[b]
 }) : x)(function(x) {
   if (typeof require !== "undefined") return require.apply(this, arguments);
   throw Error('Dynamic require of "' + x + '" is not supported');
 });
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
 
 // src/const.js
 var LOG_ALL = -1;
+var LOG_OTHER = 1;
 var LOG_CPU = 2;
 var LOG_FPU = 4;
 var LOG_MEM = 8;
@@ -30,6 +36,7 @@ var LOG_VIRTIO = 2097152;
 var LOG_9P = 4194304;
 var LOG_SB16 = 8388608;
 var LOG_FETCH = 16777216;
+var LOG_MODEM = 33554432;
 var LOG_NAMES = [
   [1, ""],
   [LOG_CPU, "CPU"],
@@ -54,7 +61,8 @@ var LOG_NAMES = [
   [LOG_VIRTIO, "VIO"],
   [LOG_9P, "9P"],
   [LOG_SB16, "SB16"],
-  [LOG_FETCH, "FETC"]
+  [LOG_FETCH, "FETC"],
+  [LOG_MODEM, "MODM"]
 ];
 var FLAG_CARRY = 1;
 var FLAG_PARITY = 4;
@@ -98,6 +106,7 @@ var FW_CFG_SIGNATURE = 0;
 var FW_CFG_ID = 1;
 var FW_CFG_RAM_SIZE = 3;
 var FW_CFG_NB_CPUS = 5;
+var FW_CFG_BOOT_MENU = 14;
 var FW_CFG_MAX_CPUS = 15;
 var FW_CFG_NUMA = 13;
 var FW_CFG_FILE_DIR = 25;
@@ -509,9 +518,15 @@ var load_file;
 var get_file_size;
 if (typeof XMLHttpRequest === "undefined" || typeof process !== "undefined" && process.versions && process.versions.node) {
   let fs;
+  const get_fs = async function() {
+    if (typeof __require !== "undefined") {
+      return __require("fs")["promises"];
+    }
+    return import("node:fs/promises");
+  };
   load_file = async function(filename, options, n_tries) {
     if (!fs) {
-      fs = await import("node:fs/promises");
+      fs = await get_fs();
     }
     if (options.range) {
       dbg_assert(!options.as_json);
@@ -539,7 +554,7 @@ if (typeof XMLHttpRequest === "undefined" || typeof process !== "undefined" && p
   };
   get_file_size = async function(path) {
     if (!fs) {
-      fs = await import("node:fs/promises");
+      fs = await get_fs();
     }
     const stat = await fs["stat"](path);
     return stat.size;
@@ -547,6 +562,11 @@ if (typeof XMLHttpRequest === "undefined" || typeof process !== "undefined" && p
 } else {
   load_file = async function(filename, options, n_tries) {
     var http = new XMLHttpRequest();
+    const abort = () => http.abort();
+    if (options.signal) {
+      if (options.signal.aborted) return;
+      options.signal.addEventListener("abort", abort, { once: true });
+    }
     http.open(options.method || "get", filename, true);
     if (options.as_json) {
       http.responseType = "json";
@@ -573,6 +593,7 @@ if (typeof XMLHttpRequest === "undefined" || typeof process !== "undefined" && p
       };
     }
     http.onload = function(e) {
+      if (options.signal) options.signal.removeEventListener("abort", abort);
       if (http.readyState === 4) {
         if (http.status !== 200 && http.status !== 206) {
           console.error("Loading the image " + filename + " failed (status %d)", http.status);
@@ -591,6 +612,7 @@ if (typeof XMLHttpRequest === "undefined" || typeof process !== "undefined" && p
       }
     };
     http.onerror = function(e) {
+      if (options.signal) options.signal.removeEventListener("abort", abort);
       console.error("Loading the image " + filename + " failed", e);
       retry();
     };
@@ -661,6 +683,13 @@ SyncBuffer.prototype.get = function(start, len, fn) {
   dbg_assert(start + len <= this.byteLength);
   fn(new Uint8Array(this.buffer, start, len));
 };
+SyncBuffer.prototype.get_and_cache = function(start, len, fn) {
+  this.get(start, len, fn);
+};
+SyncBuffer.prototype.get_from_cache = function(start, len) {
+  dbg_assert(start + len <= this.byteLength);
+  return new Uint8Array(this.buffer, start, len);
+};
 SyncBuffer.prototype.set = function(start, slice, fn) {
   dbg_assert(start + slice.byteLength <= this.byteLength);
   new Uint8Array(this.buffer, start, slice.byteLength).set(slice);
@@ -717,7 +746,7 @@ AsyncXHRBuffer.prototype.get_from_cache = function(offset, len) {
     return result;
   }
 };
-AsyncXHRBuffer.prototype.get = function(offset, len, fn) {
+AsyncXHRBuffer.prototype.get = function(offset, len, fn, options) {
   dbg_assert(offset + len <= this.byteLength);
   dbg_assert(offset % BLOCK_SIZE === 0);
   dbg_assert(len % BLOCK_SIZE === 0);
@@ -747,8 +776,21 @@ AsyncXHRBuffer.prototype.get = function(offset, len, fn) {
         fn(block2.subarray(offset - requested_start, offset - requested_start + len));
       }
     }.bind(this),
-    range: { start: requested_start, length: requested_length }
+    range: { start: requested_start, length: requested_length },
+    signal: options?.signal
   });
+};
+AsyncXHRBuffer.prototype.get_and_cache = function(offset, len, fn, options) {
+  this.get(offset, len, function(block) {
+    const start_block = offset / BLOCK_SIZE;
+    const block_count = len / BLOCK_SIZE;
+    for (let i = 0; i < block_count; i++) {
+      if (!this.block_cache.has(start_block + i)) {
+        this.block_cache.set(start_block + i, block.slice(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE));
+      }
+    }
+    fn(block);
+  }.bind(this), options);
 };
 AsyncXHRBuffer.prototype.set = function(start, data, fn) {
   var len = data.length;
@@ -835,7 +877,7 @@ AsyncXHRPartfileBuffer.prototype.load = function() {
   dbg_assert(false);
   this.onload && this.onload(/* @__PURE__ */ Object.create(null));
 };
-AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn) {
+AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options) {
   dbg_assert(offset + len <= this.byteLength);
   dbg_assert(offset % BLOCK_SIZE === 0);
   dbg_assert(len % BLOCK_SIZE === 0);
@@ -884,7 +926,8 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn) {
             if (finished === total_count) {
               fn(blocks.subarray(m_offset, m_offset + len));
             }
-          }.bind(this)
+          }.bind(this),
+          signal: options?.signal
         });
       }
     }
@@ -896,11 +939,13 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn) {
         var block2 = new Uint8Array(buffer);
         this.handle_read(offset, len, block2);
         fn(block2);
-      }.bind(this)
+      }.bind(this),
+      signal: options?.signal
     });
   }
 };
 AsyncXHRPartfileBuffer.prototype.get_from_cache = AsyncXHRBuffer.prototype.get_from_cache;
+AsyncXHRPartfileBuffer.prototype.get_and_cache = AsyncXHRBuffer.prototype.get_and_cache;
 AsyncXHRPartfileBuffer.prototype.set = AsyncXHRBuffer.prototype.set;
 AsyncXHRPartfileBuffer.prototype.handle_read = AsyncXHRBuffer.prototype.handle_read;
 AsyncXHRPartfileBuffer.prototype.get_state = AsyncXHRBuffer.prototype.get_state;
@@ -943,6 +988,8 @@ SyncFileBuffer.prototype.load_next = function(start) {
   }
 };
 SyncFileBuffer.prototype.get = SyncBuffer.prototype.get;
+SyncFileBuffer.prototype.get_and_cache = SyncBuffer.prototype.get_and_cache;
+SyncFileBuffer.prototype.get_from_cache = SyncBuffer.prototype.get_from_cache;
 SyncFileBuffer.prototype.set = SyncBuffer.prototype.set;
 SyncFileBuffer.prototype.get_buffer = SyncBuffer.prototype.get_buffer;
 SyncFileBuffer.prototype.get_state = SyncBuffer.prototype.get_state;
@@ -977,6 +1024,7 @@ AsyncFileBuffer.prototype.get = function(offset, len, fn) {
   fr.readAsArrayBuffer(this.file.slice(offset, offset + len));
 };
 AsyncFileBuffer.prototype.get_from_cache = AsyncXHRBuffer.prototype.get_from_cache;
+AsyncFileBuffer.prototype.get_and_cache = AsyncXHRBuffer.prototype.get_and_cache;
 AsyncFileBuffer.prototype.set = AsyncXHRBuffer.prototype.set;
 AsyncFileBuffer.prototype.handle_read = AsyncXHRBuffer.prototype.handle_read;
 AsyncFileBuffer.prototype.get_state = AsyncXHRBuffer.prototype.get_state;
@@ -1010,7 +1058,9 @@ AsyncFileBuffer.prototype.get_as_file = function(name) {
   return file;
 };
 function buffer_from_object(obj, zstd_decompress_worker) {
-  if (obj.buffer instanceof ArrayBuffer) {
+  if (typeof obj.get === "function" && typeof obj.set === "function") {
+    return obj;
+  } else if (obj.buffer instanceof ArrayBuffer) {
     return new SyncBuffer(obj.buffer);
   } else if (typeof File !== "undefined" && obj.buffer instanceof File) {
     let is_async = obj.async;
@@ -1273,7 +1323,7 @@ DMA.prototype.do_write = function(buffer, start, len, channel, fn) {
     }
     buffer.set(
       start,
-      this.cpu.mem8.subarray(addr, addr + read_bytes),
+      this.cpu.read_blob(addr, read_bytes),
       () => {
         if (want_more && autoinit) {
           dbg_log("DMA continuing from start", LOG_DMA);
@@ -1287,11 +1337,12 @@ DMA.prototype.do_write = function(buffer, start, len, channel, fn) {
 };
 DMA.prototype.address_get_8bit = function(channel) {
   var addr = this.channel_addr[channel];
+  var page = this.channel_page[channel];
   if (channel >= 5) {
     addr = addr << 1;
+    page &= 254;
   }
-  addr &= 65535;
-  addr |= this.channel_page[channel] << 16;
+  addr |= page << 16;
   addr |= this.channel_pagehi[channel] << 24;
   return addr;
 };
@@ -1329,7 +1380,7 @@ function IO(cpu) {
   for (var i = 0; i < 65536; i++) {
     this.ports[i] = this.create_empty_entry();
   }
-  var memory_size = cpu.memory_size[0];
+  var memory_size = cpu.guest_memory_size;
   for (var i = 0; i << MMAP_BLOCK_BITS < memory_size; i++) {
     cpu.memory_map_read8[i] = cpu.memory_map_write8[i] = void 0;
     cpu.memory_map_read32[i] = cpu.memory_map_write32[i] = void 0;
@@ -2156,9 +2207,16 @@ function any_first_digit(base) {
   }
   return commands;
 }
-register_dsp_command([14], 2, function() {
-  this.asp_registers[this.write_buffer.shift()] = this.write_buffer.shift();
+register_dsp_command([4], 1);
+register_dsp_command([5], 2);
+register_dsp_command([8], 1, function() {
+  var sub_command = this.write_buffer.shift();
+  if (sub_command === 3) {
+    this.read_buffer.clear();
+    this.read_buffer.push(255);
+  }
 });
+register_dsp_command([14], 2);
 register_dsp_command([15], 1, function() {
   this.read_buffer.clear();
   this.read_buffer.push(this.asp_registers[this.write_buffer.shift()]);
@@ -2319,8 +2377,11 @@ register_dsp_command([232], 0, function() {
   this.read_buffer.clear();
   this.read_buffer.push(this.test_register);
 });
-register_dsp_command([242, 243], 0, function() {
-  this.raise_irq();
+register_dsp_command([242], 0, function() {
+  this.raise_irq(SB_IRQ_8BIT);
+});
+register_dsp_command([243], 0, function() {
+  this.raise_irq(SB_IRQ_16BIT);
 });
 var SB_F9 = new Uint8Array(256);
 SB_F9[14] = 255;
@@ -2858,13 +2919,12 @@ function ACPI(cpu) {
     dbg_log("ACPI status write: " + h(value), LOG_ACPI);
     this.status = value;
     if (value & 1 << 13) {
-      var slp_typ = value >> 10 & 7;
-      dbg_log("ACPI power off request: SLP_TYP=" + slp_typ, LOG_ACPI);
-      this.cpu.bus.send("emulator-stopped");
+      dbg_log("ACPI power off request: SLP_TYP=" + (value >> 10 & 7), LOG_ACPI);
+      this.cpu.bus.send("acpi-power-off");
     }
   });
   io.register_read(45064, this, void 0, void 0, function() {
-    if (!this.dsdt_patched) {
+    if (!this.dsdt_patched && (++this.dsdt_patch_countdown & 1023) === 0) {
       this.dsdt_patched = this.patch_dsdt_s5();
     }
     var value = this.get_timer(v86.microtick()) & 16777215;
@@ -2913,6 +2973,7 @@ function ACPI(cpu) {
     }
   });
   this.dsdt_patched = false;
+  this.dsdt_patch_countdown = 0;
 }
 ACPI.prototype.timer = function(now) {
   var timer = this.get_timer(now);
@@ -2947,146 +3008,61 @@ ACPI.prototype.get_timer = function(now) {
 };
 ACPI.prototype.patch_dsdt_s5 = function() {
   const cpu = this.cpu;
-  const mem = cpu.mem8;
-  if (!mem || mem.length < 1048576) {
-    dbg_log("ACPI patch_dsdt_s5: mem8 not ready yet", LOG_ACPI);
-    return;
+  const signature_at = (addr, signature) => Array.from(signature).every((c, i) => cpu.read8(addr + i) === c.charCodeAt(0));
+  let rsdp = 917504;
+  while (rsdp < 1048576 && !signature_at(rsdp, "RSD PTR ")) {
+    rsdp += 16;
   }
-  const logical_limit = cpu._logical_memory_size || mem.length;
-  function gpa_read8(gpa) {
-    if (gpa < mem.length) return mem[gpa];
-    if (!cpu.resolveGPA) return 255;
-    const off = cpu.resolveGPA(gpa);
-    return off >= 0 ? mem[off] : 255;
+  if (rsdp === 1048576) {
+    return false;
   }
-  function gpa_read32(gpa) {
-    return gpa_read8(gpa) | gpa_read8(gpa + 1) << 8 | gpa_read8(gpa + 2) << 16 | gpa_read8(gpa + 3) << 24;
+  const rsdt = cpu.read32s(rsdp + 16) >>> 0;
+  if (!signature_at(rsdt, "RSDT")) {
+    return false;
   }
-  function gpa_write8(gpa, value) {
-    if (gpa < mem.length) {
-      mem[gpa] = value;
-      return;
-    }
-    if (!cpu.resolveGPA) return;
-    const page_gpa = gpa & ~4095;
-    let off;
-    if (cpu.pool_lookup) {
-      const frame = cpu.pool_lookup(page_gpa);
-      if (frame > 0) {
-        off = frame + (gpa & 4095);
-      }
-    }
-    if (off === void 0) {
-      const frame = cpu.swap_page_in(page_gpa, 1);
-      if (frame > 0) {
-        off = frame + (gpa & 4095);
-      }
-    }
-    if (off !== void 0 && off >= 0) mem[off] = value;
-  }
-  const RSD_SIG = [82, 83, 68, 32, 80, 84, 82, 32];
-  let rsdp_addr = -1;
-  outer: for (let addr = 917504; addr < 1048576 - 8; addr += 16) {
-    for (let i = 0; i < 8; i++) {
-      if (mem[addr + i] !== RSD_SIG[i]) continue outer;
-    }
-    rsdp_addr = addr;
-    break;
-  }
-  if (rsdp_addr === -1) {
-    dbg_log("ACPI patch_dsdt_s5: RSDP not found in 0xE0000\u20130xFFFFF", LOG_ACPI);
-    return;
-  }
-  dbg_log("ACPI patch_dsdt_s5: RSDP at " + h(rsdp_addr), LOG_ACPI);
-  const rsdt_addr = gpa_read32(rsdp_addr + 16);
-  if (rsdt_addr === 0 || rsdt_addr >>> 0 >= logical_limit) {
-    dbg_log("ACPI patch_dsdt_s5: invalid RSDT address " + h(rsdt_addr >>> 0), LOG_ACPI);
-    return;
-  }
-  dbg_log("ACPI patch_dsdt_s5: RSDT at " + h(rsdt_addr >>> 0), LOG_ACPI);
-  if (gpa_read8(rsdt_addr) !== 82 || gpa_read8(rsdt_addr + 1) !== 83 || gpa_read8(rsdt_addr + 2) !== 68 || gpa_read8(rsdt_addr + 3) !== 84) {
-    dbg_log("ACPI patch_dsdt_s5: RSDT signature mismatch", LOG_ACPI);
-    return;
-  }
-  const rsdt_len = gpa_read32(rsdt_addr + 4);
-  const entry_count = rsdt_len - 36 >>> 2;
-  let facp_addr = -1;
-  for (let i = 0; i < entry_count; i++) {
-    const ptr_off = rsdt_addr + 36 + i * 4;
-    const entry = gpa_read32(ptr_off);
-    if (entry === 0 || entry >>> 0 >= logical_limit) continue;
-    if (gpa_read8(entry) === 70 && gpa_read8(entry + 1) === 65 && gpa_read8(entry + 2) === 67 && gpa_read8(entry + 3) === 80) {
-      facp_addr = entry;
-      break;
+  const rsdt_length = cpu.read32s(rsdt + 4) >>> 0;
+  let dsdt = 0;
+  for (let entry = rsdt + 36; entry < rsdt + rsdt_length; entry += 4) {
+    const table2 = cpu.read32s(entry) >>> 0;
+    if (signature_at(table2, "FACP")) {
+      dsdt = cpu.read32s(table2 + 40) >>> 0;
     }
   }
-  if (facp_addr === -1) {
-    dbg_log("ACPI patch_dsdt_s5: FACP not found in RSDT", LOG_ACPI);
-    return;
+  if (!dsdt || !signature_at(dsdt, "DSDT")) {
+    return false;
   }
-  dbg_log("ACPI patch_dsdt_s5: FACP at " + h(facp_addr >>> 0), LOG_ACPI);
-  const dsdt_addr = gpa_read32(facp_addr + 40);
-  if (dsdt_addr === 0 || dsdt_addr >>> 0 >= logical_limit) {
-    dbg_log("ACPI patch_dsdt_s5: invalid DSDT address " + h(dsdt_addr >>> 0), LOG_ACPI);
-    return;
+  const length = cpu.read32s(dsdt + 4) >>> 0;
+  const table = cpu.read_blob(dsdt, length);
+  const s5_name = [95, 83, 53, 95];
+  if (table.some((_, i) => i >= 36 && s5_name.every((byte, j) => table[i + j] === byte))) {
+    return true;
   }
-  dbg_log("ACPI patch_dsdt_s5: DSDT at " + h(dsdt_addr >>> 0), LOG_ACPI);
-  if (gpa_read8(dsdt_addr) !== 68 || gpa_read8(dsdt_addr + 1) !== 83 || gpa_read8(dsdt_addr + 2) !== 68 || gpa_read8(dsdt_addr + 3) !== 84) {
-    dbg_log("ACPI patch_dsdt_s5: DSDT signature mismatch", LOG_ACPI);
-    return;
-  }
-  const dsdt_len_orig = gpa_read32(dsdt_addr + 4);
-  const aml_end = dsdt_addr + dsdt_len_orig;
-  for (let a = dsdt_addr + 36; a < aml_end - 4; a++) {
-    if (gpa_read8(a) === 95 && gpa_read8(a + 1) === 83 && gpa_read8(a + 2) === 53 && gpa_read8(a + 3) === 95) {
-      dbg_log("ACPI patch_dsdt_s5: \\_S5_ already present, skipping patch", LOG_ACPI);
-      return;
-    }
-  }
-  if (aml_end + 16 >>> 0 > logical_limit) {
-    dbg_log("ACPI patch_dsdt_s5: no room to append \\S5_ AML", LOG_ACPI);
-    return;
-  }
-  const S5_AML = [
+  const patched = new Uint8Array(length + 16);
+  patched.set(table);
+  patched.set([
     8,
-    95,
-    83,
-    53,
-    95,
-    // NameOp + "_S5_"
+    ...s5_name,
+    // NameOp _S5_
     18,
     10,
     4,
-    // PackageOp, PkgLength, NumElements
+    // PackageOp, PkgLength, 4 elements
     10,
     5,
     10,
     5,
-    // SLP_TYPa, SLP_TYPb
+    // SLP_TYPa, SLP_TYPb: 5
     10,
     5,
     10,
     5
-    // Reserved entries
-  ];
-  for (let i = 0; i < S5_AML.length; i++) {
-    gpa_write8(aml_end + i, S5_AML[i]);
-  }
-  const new_len = dsdt_len_orig + 16;
-  gpa_write8(dsdt_addr + 4, new_len & 255);
-  gpa_write8(dsdt_addr + 5, new_len >>> 8 & 255);
-  gpa_write8(dsdt_addr + 6, new_len >>> 16 & 255);
-  gpa_write8(dsdt_addr + 7, new_len >>> 24 & 255);
-  gpa_write8(dsdt_addr + 9, 0);
-  let sum = 0;
-  for (let i = 0; i < new_len; i++) {
-    sum += gpa_read8(dsdt_addr + i);
-  }
-  gpa_write8(dsdt_addr + 9, 256 - (sum & 255) & 255);
-  dbg_log(
-    "ACPI patch_dsdt_s5: appended \\_S5_ AML at " + h(aml_end >>> 0) + ", DSDT len " + h(dsdt_len_orig >>> 0) + " \u2192 " + h(new_len >>> 0),
-    LOG_ACPI
-  );
+    // reserved
+  ], length);
+  new DataView(patched.buffer).setUint32(4, patched.length, true);
+  patched[9] = 0;
+  patched[9] = -patched.reduce((sum, byte) => sum + byte, 0) & 255;
+  cpu.write_blob(patched, dsdt);
+  dbg_log("ACPI: added \\_S5_ to the DSDT at " + h(dsdt), LOG_ACPI);
   return true;
 };
 ACPI.prototype.get_state = function() {
@@ -3180,8 +3156,10 @@ PIT.prototype.timer = function(now, no_irq) {
   var time_to_next_interrupt = 100;
   if (!no_irq) {
     if (this.counter_enabled[0] && this.did_rollover(0, now)) {
+      const diff = now - this.counter_start_time[0];
+      const diff_in_ticks = Math.floor(diff * OSCILLATOR_FREQ);
       this.counter_start_value[0] = this.get_counter_value(0, now);
-      this.counter_start_time[0] = now;
+      this.counter_start_time[0] = diff < 0 ? now : this.counter_start_time[0] + diff_in_ticks / OSCILLATOR_FREQ;
       dbg_log("pit interrupt. new value: " + this.counter_start_value[0], LOG_PIT);
       this.cpu.device_lower_irq(0);
       this.cpu.device_raise_irq(0);
@@ -3326,6 +3304,8 @@ var UART_IIR_THRI = 2;
 var UART_IIR_RDI = 4;
 var UART_IIR_CTI = 12;
 var UART_MCR_LOOPBACK = 16;
+var UART_MCR_RTS = 2;
+var UART_MCR_DTR = 1;
 var UART_LSR_DATA_READY = 1;
 var UART_LSR_TX_EMPTY = 32;
 var UART_LSR_TRANSMITTER_EMPTY = 64;
@@ -3333,10 +3313,6 @@ var UART_MSR_DCD = 7;
 var UART_MSR_RI = 6;
 var UART_MSR_DSR = 5;
 var UART_MSR_CTS = 4;
-var UART_MSR_DDCD = 3;
-var UART_MSR_TERI = 2;
-var UART_MSR_DDSR = 1;
-var UART_MSR_DCTS = 0;
 function UART(cpu, port, bus) {
   this.bus = bus;
   this.cpu = cpu;
@@ -3378,24 +3354,17 @@ function UART(cpu, port, bus) {
   this.bus.register("serial" + this.com + "-input", function(data) {
     this.data_received(data);
   }, this);
-  this.bus.register("serial" + this.com + "-modem-status-input", function(data) {
-    this.set_modem_status(data);
-  }, this);
   this.bus.register("serial" + this.com + "-carrier-detect-input", function(data) {
-    const status = data ? this.modem_status | 1 << UART_MSR_DCD | 1 << UART_MSR_DDCD : this.modem_status & ~(1 << UART_MSR_DCD) & ~(1 << UART_MSR_DDCD);
-    this.set_modem_status(status);
+    this.set_modem_status_bit(UART_MSR_DCD, data);
   }, this);
   this.bus.register("serial" + this.com + "-ring-indicator-input", function(data) {
-    const status = data ? this.modem_status | 1 << UART_MSR_RI | 1 << UART_MSR_TERI : this.modem_status & ~(1 << UART_MSR_RI) & ~(1 << UART_MSR_TERI);
-    this.set_modem_status(status);
+    this.set_modem_status_bit(UART_MSR_RI, data);
   }, this);
   this.bus.register("serial" + this.com + "-data-set-ready-input", function(data) {
-    const status = data ? this.modem_status | 1 << UART_MSR_DSR | 1 << UART_MSR_DDSR : this.modem_status & ~(1 << UART_MSR_DSR) & ~(1 << UART_MSR_DDSR);
-    this.set_modem_status(status);
+    this.set_modem_status_bit(UART_MSR_DSR, data);
   }, this);
   this.bus.register("serial" + this.com + "-clear-to-send-input", function(data) {
-    const status = data ? this.modem_status | 1 << UART_MSR_CTS | 1 << UART_MSR_DCTS : this.modem_status & ~(1 << UART_MSR_CTS) & ~(1 << UART_MSR_DCTS);
-    this.set_modem_status(status);
+    this.set_modem_status_bit(UART_MSR_CTS, data);
   }, this);
   var io = cpu.io;
   io.register_write(port, this, function(out_byte) {
@@ -3469,7 +3438,14 @@ function UART(cpu, port, bus) {
   });
   io.register_write(port | 4, this, function(out_byte) {
     dbg_log("modem control: " + h(out_byte), LOG_SERIAL);
+    const bits_changed = this.modem_control ^ out_byte;
     this.modem_control = out_byte;
+    if (bits_changed & UART_MCR_DTR) {
+      this.bus.send("serial" + this.com + "-data-terminal-ready-output", !!(out_byte & UART_MCR_DTR));
+    }
+    if (bits_changed & UART_MCR_RTS) {
+      this.bus.send("serial" + this.com + "-request-to-send-output", !!(out_byte & UART_MCR_RTS));
+    }
   });
   io.register_read(port | 5, this, function() {
     dbg_log("read line status: " + h(this.lsr), LOG_SERIAL);
@@ -3480,12 +3456,10 @@ function UART(cpu, port, bus) {
   });
   io.register_read(port | 6, this, function() {
     dbg_log("read modem status: " + h(this.modem_status), LOG_SERIAL);
+    const result = this.modem_status;
     this.modem_status &= 240;
-    return this.modem_status;
-  });
-  io.register_write(port | 6, this, function(out_byte) {
-    dbg_log("write modem status: " + h(out_byte), LOG_SERIAL);
-    this.set_modem_status(out_byte);
+    this.ClearInterrupt(UART_IIR_MSI);
+    return result;
   });
   io.register_read(port | 7, this, function() {
     return this.scratch_register;
@@ -3580,13 +3554,121 @@ UART.prototype.write_data = function(out_byte) {
     }
   }
 };
-UART.prototype.set_modem_status = function(status) {
-  dbg_log("modem status: " + h(status), LOG_SERIAL);
-  const prev_delta_bits = this.modem_status & 15;
-  let delta = (this.modem_status ^ status) >> 4;
-  delta |= prev_delta_bits;
-  this.modem_status = status;
-  this.modem_status |= delta;
+UART.prototype.set_modem_status_bit = function(msr_bit, set_bit) {
+  const new_modem_status = set_bit ? this.modem_status | 1 << msr_bit : this.modem_status & ~(1 << msr_bit);
+  const new_delta_bits = (this.modem_status ^ new_modem_status) >> 4;
+  this.modem_status = new_modem_status | new_delta_bits;
+  if (this.modem_status & 15) {
+    this.ThrowInterrupt(UART_IIR_MSI);
+  }
+};
+
+// src/parallel.js
+var DATA_PORT = 0;
+var STATUS_PORT = 1;
+var CONTROL_PORT = 2;
+var STATUS_ERROR = 8;
+var STATUS_SELECT = 16;
+var STATUS_ACK = 64;
+var STATUS_NOT_BUSY = 128;
+var CONTROL_IRQ_ENABLE = 16;
+var CONTROL_MASK = 31;
+var STATUS_IDLE = STATUS_NOT_BUSY | STATUS_ACK | STATUS_SELECT | STATUS_ERROR;
+function ParallelPort(cpu, port, irq, lpt, bus) {
+  this.cpu = cpu;
+  this.bus = bus;
+  this.data = 0;
+  this.status = STATUS_IDLE;
+  this.control = 0;
+  this.status_latched = void 0;
+  this.irq = irq;
+  this.lpt = lpt;
+  this.data_output_event = "parallel" + this.lpt + "-data-output";
+  this.control_output_event = "parallel" + this.lpt + "-control-output";
+  this.status_input_event = "parallel" + this.lpt + "-status-input";
+  const io = cpu.io;
+  this.bus.register(this.status_input_event, this.set_status, this);
+  io.register_read(port + DATA_PORT, this, this.read_data, this.read_data_status);
+  io.register_read(port + STATUS_PORT, this, this.read_status, this.read_status_control);
+  io.register_read(port + CONTROL_PORT, this, this.read_control);
+  io.register_write(port + DATA_PORT, this, this.write_data, this.write_data_status);
+  io.register_write(port + STATUS_PORT, this, this.write_status, this.write_status_control);
+  io.register_write(port + CONTROL_PORT, this, this.write_control);
+}
+ParallelPort.prototype.read_data = function() {
+  return this.data;
+};
+ParallelPort.prototype.read_data_status = function() {
+  return this.read_data() | this.read_status() << 8;
+};
+ParallelPort.prototype.read_status_control = function() {
+  return this.read_status() | this.read_control() << 8;
+};
+ParallelPort.prototype.read_control = function() {
+  return this.control;
+};
+ParallelPort.prototype.write_data = function(value) {
+  dbg_assert(value >= 0 && value <= 255);
+  this.data = value & 255;
+  this.bus.send(this.data_output_event, this.data);
+};
+ParallelPort.prototype.write_data_status = function(value) {
+  dbg_assert(value >= 0 && value <= 65535);
+  this.write_data(value & 255);
+  this.write_status(value >> 8 & 255);
+};
+ParallelPort.prototype.write_status = function(value) {
+  dbg_assert(value >= 0 && value <= 255);
+};
+ParallelPort.prototype.write_status_control = function(value) {
+  dbg_assert(value >= 0 && value <= 65535);
+  this.write_status(value & 255);
+  this.write_control(value >> 8 & 255);
+};
+ParallelPort.prototype.set_status = function(value) {
+  dbg_assert(value >= 0 && value <= 255);
+  const status_next = value & 255;
+  const ack_prev = this.status & STATUS_ACK;
+  const ack_next = status_next & STATUS_ACK;
+  this.status = status_next;
+  const ack_fell = ack_prev && !ack_next;
+  if (ack_fell) {
+    this.status_latched = status_next;
+    if (this.control & CONTROL_IRQ_ENABLE) {
+      this.cpu.device_lower_irq(this.irq);
+      this.cpu.device_raise_irq(this.irq);
+    }
+  }
+};
+ParallelPort.prototype.read_status = function() {
+  if (this.status_latched !== void 0) {
+    const status = this.status_latched;
+    this.status_latched = void 0;
+    return status;
+  }
+  return this.status;
+};
+ParallelPort.prototype.write_control = function(value) {
+  dbg_assert(value >= 0 && value <= 255);
+  this.control = value & CONTROL_MASK;
+  this.bus.send(this.control_output_event, this.control);
+};
+ParallelPort.prototype.get_state = function() {
+  return [
+    this.data,
+    this.status,
+    this.control,
+    this.status_latched
+  ];
+};
+ParallelPort.prototype.set_state = function(state) {
+  if (!state) {
+    return;
+  }
+  this.data = state[0];
+  this.status = state[1];
+  this.control = state[2];
+  this.status_latched = state[3];
 };
 
 // src/pci.js
@@ -3951,11 +4033,12 @@ PCI.prototype.pci_query = function() {
 PCI.prototype.pci_write8 = function(address, written) {
   var bdf = address >> 8 & 65535;
   var addr = address & 255;
-  var space = new Uint8Array(this.device_spaces[bdf].buffer);
-  var device = this.devices[bdf];
-  if (!space) {
+  var device_space = this.device_spaces[bdf];
+  if (!device_space) {
     return;
   }
+  var space = new Uint8Array(device_space.buffer);
+  var device = this.devices[bdf];
   dbg_assert(
     !(addr >= 16 && addr < 44 || addr >= 48 && addr < 52),
     "PCI: Expected 32-bit write, got 8-bit (addr: " + h(addr) + ")"
@@ -3967,11 +4050,12 @@ PCI.prototype.pci_write16 = function(address, written) {
   dbg_assert((address & 1) === 0);
   var bdf = address >> 8 & 65535;
   var addr = address & 255;
-  var space = new Uint16Array(this.device_spaces[bdf].buffer);
-  var device = this.devices[bdf];
-  if (!space) {
+  var device_space = this.device_spaces[bdf];
+  if (!device_space) {
     return;
   }
+  var space = new Uint16Array(device_space.buffer);
+  var device = this.devices[bdf];
   if (addr >= 16 && addr < 44) {
     dbg_log("Warning: PCI: Expected 32-bit write, got 16-bit (addr: " + h(addr) + ")");
     return;
@@ -6061,11 +6145,11 @@ function Marshall(typelist, input, struct, offset) {
         struct[offset++] = 0;
         struct[offset++] = 0;
         size += 2;
-        var stringBytes = texten.encode(item);
-        size += stringBytes.byteLength;
-        length += stringBytes.byteLength;
-        struct.set(stringBytes, offset);
-        offset += stringBytes.byteLength;
+        var string_bytes = texten.encode(item);
+        size += string_bytes.byteLength;
+        length += string_bytes.byteLength;
+        struct.set(string_bytes, offset);
+        offset += string_bytes.byteLength;
         struct[lengthoffset + 0] = length & 255;
         struct[lengthoffset + 1] = length >> 8 & 255;
         break;
@@ -6111,9 +6195,9 @@ function Unmarshall(typelist, struct, state) {
       case "s":
         var len = struct[offset++];
         len += struct[offset++] << 8;
-        var stringBytes = struct.slice(offset, offset + len);
+        var string_bytes = struct.slice(offset, offset + len);
         offset += len;
-        output.push(textde.decode(stringBytes));
+        output.push(textde.decode(string_bytes));
         break;
       case "Q":
         state.offset = offset;
@@ -6317,7 +6401,7 @@ VirtioConsole.prototype.SendWindowSize = function(port, cols = void 0, rows = vo
   cols = cols || this.cols;
   const bufchain = this.virtio.queues[2].pop_request();
   const buf = new Uint8Array(12);
-  Marshall(["w", "h", "h", "h", "h"], [port, VIRTIO_CONSOLE_RESIZE, 0, rows, cols], buf, 0);
+  Marshall(["w", "h", "h", "h", "h"], [port, VIRTIO_CONSOLE_RESIZE, 0, cols, rows], buf, 0);
   this.Send(2, bufchain, buf);
 };
 VirtioConsole.prototype.SendName = function(port, name) {
@@ -6382,6 +6466,9 @@ function PS2(cpu, bus) {
     this.mouse_send_delta(data[0], data[1]);
   }, this);
   this.bus.register("mouse-wheel", function(data) {
+    if (!this.have_mouse || !this.use_mouse || !this.mouse_stream_active()) {
+      return;
+    }
     this.wheel_movement -= data[0];
     this.wheel_movement -= data[1] * 2;
     this.wheel_movement = Math.min(7, Math.max(-8, this.wheel_movement));
@@ -6489,6 +6576,9 @@ PS2.prototype.set_state = function(state) {
   this.mouse_buffer.clear();
   this.bus.send("mouse-enable", this.use_mouse);
 };
+PS2.prototype.mouse_stream_active = function() {
+  return this.enable_mouse_stream && !(this.command_register & 32);
+};
 PS2.prototype.raise_irq = function() {
   if (this.next_byte_is_ready) {
     return;
@@ -6531,7 +6621,7 @@ PS2.prototype.mouse_send_delta = function(delta_x, delta_y) {
   const factor = 1;
   this.mouse_delta_x += delta_x * factor;
   this.mouse_delta_y += delta_y * factor;
-  if (this.enable_mouse_stream) {
+  if (this.mouse_stream_active()) {
     var change_x = this.mouse_delta_x | 0, change_y = this.mouse_delta_y | 0;
     if (change_x || change_y) {
       this.mouse_delta_x -= change_x;
@@ -6545,7 +6635,7 @@ PS2.prototype.mouse_send_click = function(left, middle, right) {
     return;
   }
   this.mouse_clicks = left | right << 1 | middle << 2;
-  if (this.enable_mouse_stream) {
+  if (this.mouse_stream_active()) {
     this.send_mouse_packet(0, 0);
   }
 };
@@ -6823,6 +6913,12 @@ PS2.prototype.port64_write = function(write_byte) {
     case 96:
       this.read_command_register = true;
       break;
+    case 208:
+      this.kbd_buffer.clear();
+      this.mouse_buffer.clear();
+      this.kbd_buffer.push(this.controller_output_port);
+      this.kbd_irq();
+      break;
     case 209:
       this.read_controller_output_port = true;
       break;
@@ -6873,6 +6969,248 @@ PS2.prototype.port64_write = function(write_byte) {
     default:
       dbg_log("port 64: Unimplemented command byte: " + h(write_byte), LOG_PS2);
   }
+};
+
+// src/vmware.js
+var VMWARE_PORT = 22104;
+var VMWARE_MAGIC = 1447909480;
+var CMD_GETSELLENGTH = 6;
+var CMD_GETNEXTPIECE = 7;
+var CMD_SETSELLENGTH = 8;
+var CMD_SETNEXTPIECE = 9;
+var CMD_GETVERSION = 10;
+var CMD_GETTIME = 23;
+var CMD_ABSPOINTER_DATA = 39;
+var CMD_ABSPOINTER_STATUS = 40;
+var CMD_ABSPOINTER_COMMAND = 41;
+var ABSPOINTER_ENABLE = 1161905490;
+var ABSPOINTER_DISABLE = 245;
+var ABSPOINTER_RELATIVE = 1279611474;
+var ABSPOINTER_ABSOLUTE = 1396851026;
+var READ_ID = 876762442;
+var BUTTON_LEFT = 32;
+var BUTTON_RIGHT = 16;
+var BUTTON_MIDDLE = 8;
+var RELATIVE_PACKET = 65536;
+var QUEUE_MAX = 1024;
+var CLIP_MAX = 65536;
+function VMwareMouse(cpu, bus) {
+  this.cpu = cpu;
+  this.bus = bus;
+  this.enabled = false;
+  this.absolute = false;
+  this.queue = [];
+  this.buttons = 0;
+  this.last_x = -1;
+  this.last_y = -1;
+  this.tail_is_move = false;
+  this.clip_out = new Uint8Array(0);
+  this.clip_out_cursor = 0;
+  this.clip_out_fresh = false;
+  this.clip_in = new Uint8Array(0);
+  this.clip_in_cursor = 0;
+  this.bus.register("vmware-clipboard-host", function(data) {
+    this.clip_out = data.length > CLIP_MAX ? data.subarray(0, CLIP_MAX) : data;
+    this.clip_out_cursor = 0;
+    this.clip_out_fresh = true;
+  }, this);
+  this.host_pointer_locked = false;
+  this.rel_dx = 0;
+  this.rel_dy = 0;
+  this.bus.register("mouse-absolute", function(data) {
+    const x = Math.max(0, Math.min(65535, Math.round(data[0] / data[2] * 65535)));
+    const y = Math.max(0, Math.min(65535, Math.round(data[1] / data[3] * 65535)));
+    if (x === this.last_x && y === this.last_y) {
+      return;
+    }
+    this.last_x = x;
+    this.last_y = y;
+    this.push_absolute(0, true);
+  }, this);
+  this.bus.register("mouse-delta", function(data) {
+    if (!this.host_pointer_locked) {
+      return;
+    }
+    this.rel_dx += data[0];
+    this.rel_dy += data[1];
+    const dx = this.rel_dx | 0;
+    const dy = this.rel_dy | 0;
+    if (!dx && !dy) {
+      return;
+    }
+    this.rel_dx -= dx;
+    this.rel_dy -= dy;
+    this.push_relative(dx, dy, 0, true);
+  }, this);
+  this.bus.register("mouse-pointer-lock", function(locked) {
+    this.host_pointer_locked = locked;
+    this.rel_dx = 0;
+    this.rel_dy = 0;
+  }, this);
+  this.bus.register("mouse-click", function(data) {
+    this.buttons = (data[0] ? BUTTON_LEFT : 0) | (data[1] ? BUTTON_MIDDLE : 0) | (data[2] ? BUTTON_RIGHT : 0);
+    if (this.host_pointer_locked) {
+      this.push_relative(0, 0, 0, false);
+    } else {
+      this.push_absolute(0, false);
+    }
+  }, this);
+  this.bus.register("mouse-wheel", function(data) {
+    if (this.host_pointer_locked) {
+      this.push_relative(0, 0, -data[0] | 0, false);
+    } else {
+      this.push_absolute(-data[0] | 0, false);
+    }
+  }, this);
+  const nop = function() {
+  };
+  cpu.io.register_read(
+    VMWARE_PORT,
+    this,
+    function() {
+      return 255;
+    },
+    function() {
+      return 65535;
+    },
+    this.port_read32
+  );
+  cpu.io.register_write(VMWARE_PORT, this, nop, nop, nop);
+}
+VMwareMouse.prototype.push_absolute = function(wheel, move_only) {
+  if (!this.enabled || !this.absolute || this.last_x < 0) {
+    return;
+  }
+  if (move_only && this.tail_is_move && this.queue.length >= 4 && !(this.queue[this.queue.length - 4] & RELATIVE_PACKET)) {
+    this.queue[this.queue.length - 3] = this.last_x;
+    this.queue[this.queue.length - 2] = this.last_y;
+    return;
+  }
+  this.push_packet(this.buttons, this.last_x, this.last_y, wheel, move_only);
+};
+VMwareMouse.prototype.push_relative = function(dx, dy, wheel, move_only) {
+  if (!this.enabled) {
+    return;
+  }
+  if (move_only && this.tail_is_move && this.queue.length >= 4 && this.queue[this.queue.length - 4] & RELATIVE_PACKET) {
+    this.queue[this.queue.length - 3] += dx;
+    this.queue[this.queue.length - 2] += dy;
+    return;
+  }
+  this.push_packet(this.buttons | RELATIVE_PACKET, dx, dy, wheel, move_only);
+};
+VMwareMouse.prototype.push_packet = function(status, x, y, wheel, move_only) {
+  if (this.queue.length + 4 > QUEUE_MAX) {
+    this.enabled = false;
+    this.queue.length = 0;
+    dbg_log("vmware mouse: queue overflow, disabling", LOG_OTHER);
+    return;
+  }
+  this.queue.push(status, x, y, wheel);
+  this.tail_is_move = move_only;
+};
+VMwareMouse.prototype.port_read32 = function() {
+  const reg32 = this.cpu.reg32;
+  if (reg32[REG_EAX] !== VMWARE_MAGIC) {
+    return 4294967295 | 0;
+  }
+  switch (reg32[REG_ECX] & 65535) {
+    case CMD_GETVERSION:
+      reg32[REG_EBX] = VMWARE_MAGIC;
+      return 6;
+    case CMD_GETSELLENGTH:
+      if (!this.clip_out_fresh) {
+        return 4294967295 | 0;
+      }
+      this.clip_out_fresh = false;
+      this.clip_out_cursor = 0;
+      return this.clip_out.length;
+    case CMD_GETNEXTPIECE: {
+      const c = this.clip_out;
+      let i = this.clip_out_cursor;
+      const v = c[i] | 0 | (c[i + 1] | 0) << 8 | (c[i + 2] | 0) << 16 | (c[i + 3] | 0) << 24;
+      this.clip_out_cursor = i + 4;
+      return v;
+    }
+    case CMD_SETSELLENGTH: {
+      const n = Math.min(reg32[REG_EBX] >>> 0, CLIP_MAX);
+      this.clip_in = new Uint8Array(n);
+      this.clip_in_cursor = 0;
+      if (n === 0) {
+        this.bus.send("vmware-clipboard-guest", this.clip_in);
+      }
+      return 0;
+    }
+    case CMD_SETNEXTPIECE: {
+      const c = this.clip_in;
+      const v = reg32[REG_EBX] >>> 0;
+      let i = this.clip_in_cursor;
+      if (i < c.length) c[i++] = v;
+      if (i < c.length) c[i++] = v >>> 8;
+      if (i < c.length) c[i++] = v >>> 16;
+      if (i < c.length) c[i++] = v >>> 24;
+      this.clip_in_cursor = i;
+      if (i >= c.length) {
+        this.bus.send("vmware-clipboard-guest", c);
+        this.clip_in = new Uint8Array(0);
+        this.clip_in_cursor = 0;
+      }
+      return 0;
+    }
+    case CMD_GETTIME: {
+      const now = Date.now();
+      reg32[REG_EBX] = now % 1e3 * 1e3;
+      reg32[REG_ECX] = 1e6;
+      reg32[REG_EDX] = -new Date(now).getTimezoneOffset();
+      return now / 1e3 >>> 0;
+    }
+    case CMD_ABSPOINTER_STATUS:
+      return this.enabled ? this.queue.length : 4294901760 | 0;
+    case CMD_ABSPOINTER_DATA: {
+      const n = Math.min(reg32[REG_EBX] >>> 0, 4, this.queue.length);
+      const v = [0, 0, 0, 0];
+      for (let i = 0; i < n; i++) {
+        v[i] = this.queue.shift();
+      }
+      reg32[REG_EBX] = v[1];
+      reg32[REG_ECX] = v[2];
+      reg32[REG_EDX] = v[3];
+      return v[0];
+    }
+    case CMD_ABSPOINTER_COMMAND:
+      switch (reg32[REG_EBX]) {
+        case ABSPOINTER_ENABLE:
+          this.enabled = true;
+          this.queue.length = 0;
+          this.tail_is_move = false;
+          this.queue.push(READ_ID);
+          break;
+        case ABSPOINTER_DISABLE:
+          this.enabled = false;
+          this.absolute = false;
+          this.queue.length = 0;
+          this.bus.send("vmware-absolute-mouse", false);
+          break;
+        case ABSPOINTER_ABSOLUTE:
+          this.absolute = true;
+          this.bus.send("vmware-absolute-mouse", true);
+          break;
+        case ABSPOINTER_RELATIVE:
+          this.absolute = false;
+          this.bus.send("vmware-absolute-mouse", false);
+          break;
+      }
+      return 0;
+  }
+  return 4294967295 | 0;
+};
+VMwareMouse.prototype.get_state = function() {
+  return [this.enabled, this.absolute];
+};
+VMwareMouse.prototype.set_state = function(state) {
+  this.enabled = state[0];
+  this.absolute = state[1];
+  this.bus.send("vmware-absolute-mouse", this.absolute);
 };
 
 // src/elf.js
@@ -7065,6 +7403,8 @@ var CMOS_MEM_BASE_LOW = 21;
 var CMOS_MEM_BASE_HIGH = 22;
 var CMOS_MEM_OLD_EXT_LOW = 23;
 var CMOS_MEM_OLD_EXT_HIGH = 24;
+var CMOS_DISK_DRIVE1_TYPE = 25;
+var CMOS_DISK_DRIVE2_TYPE = 26;
 var CMOS_DISK_DRIVE1_CYL = 27;
 var CMOS_DISK_DRIVE2_CYL = 36;
 var CMOS_MEM_EXTMEM_LOW = 48;
@@ -7782,7 +8122,12 @@ FloppyController.prototype.exec_read_id = function(args) {
   if (curr_drive.max_sect !== 0) {
     curr_drive.curr_sect = curr_drive.curr_sect % curr_drive.max_sect + 1;
   }
-  this.end_read_write(0, 0, 0);
+  this.msr &= ~MSR_RQM;
+  setTimeout(() => {
+    if (this.cmd_phase === CMD_PHASE_EXECUTION && (this.cmd_code & 191) === CMD_READ_ID) {
+      this.end_read_write(0, 0, 0);
+    }
+  }, 10);
 };
 FloppyController.prototype.exec_specify = function(args) {
   const hut_srt = args[0];
@@ -8361,6 +8706,7 @@ var ATA_CMD_WRITE_MULTIPLE = 57;
 var ATA_CMD_WRITE_MULTIPLE_EXT = 197;
 var ATA_CMD_WRITE_SECTORS = 48;
 var ATA_CMD_WRITE_SECTORS_EXT = 52;
+var ATA_CMD_READ_LOG_EXT = 47;
 var ATA_CMD_10h = 16;
 var ATA_CMD_F0h = 240;
 var ATA_CMD_NAME = {
@@ -8396,6 +8742,7 @@ var ATA_CMD_NAME = {
   [ATA_CMD_WRITE_MULTIPLE_EXT]: "WRITE MULTIPLE EXT",
   [ATA_CMD_WRITE_SECTORS]: "WRITE SECTORS",
   [ATA_CMD_WRITE_SECTORS_EXT]: "WRITE SECTORS EXT",
+  [ATA_CMD_READ_LOG_EXT]: "READ LOG EXT",
   [ATA_CMD_10h]: "<UNKNOWN 10h>",
   [ATA_CMD_F0h]: "<VENDOR-SPECIFIC F0h>"
 };
@@ -8410,6 +8757,7 @@ var ATAPI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL = 30;
 var ATAPI_CMD_READ_10 = 40;
 var ATAPI_CMD_READ_12 = 168;
 var ATAPI_CMD_READ_CAPACITY = 37;
+var ATAPI_CMD_READ_FORMAT_CAPACITIES = 35;
 var ATAPI_CMD_READ_CD = 190;
 var ATAPI_CMD_READ_DISK_INFORMATION = 81;
 var ATAPI_CMD_READ_SUBCHANNEL = 66;
@@ -8418,6 +8766,8 @@ var ATAPI_CMD_READ_TRACK_INFORMATION = 82;
 var ATAPI_CMD_REQUEST_SENSE = 3;
 var ATAPI_CMD_START_STOP_UNIT = 27;
 var ATAPI_CMD_TEST_UNIT_READY = 0;
+var ATAPI_CMD_REPORT_KEY = 164;
+var ATAPI_CMD_READ_DISC_STRUCTURE = 173;
 var ATAPI_CF_NONE = 0;
 var ATAPI_CF_NEEDS_DISK = 1;
 var ATAPI_CMD = {
@@ -8432,6 +8782,7 @@ var ATAPI_CMD = {
   [ATAPI_CMD_READ_10]: { name: "READ (10)", flags: ATAPI_CF_NEEDS_DISK },
   [ATAPI_CMD_READ_12]: { name: "READ (12)", flags: ATAPI_CF_NEEDS_DISK },
   [ATAPI_CMD_READ_CAPACITY]: { name: "READ CAPACITY", flags: ATAPI_CF_NEEDS_DISK },
+  [ATAPI_CMD_READ_FORMAT_CAPACITIES]: { name: "READ FORMAT CAPACITIES", flags: ATAPI_CF_NEEDS_DISK },
   [ATAPI_CMD_READ_CD]: { name: "READ CD", flags: ATAPI_CF_NEEDS_DISK },
   [ATAPI_CMD_READ_DISK_INFORMATION]: { name: "READ DISK INFORMATION", flags: ATAPI_CF_NEEDS_DISK },
   [ATAPI_CMD_READ_SUBCHANNEL]: { name: "READ SUBCHANNEL", flags: ATAPI_CF_NEEDS_DISK },
@@ -8439,7 +8790,9 @@ var ATAPI_CMD = {
   [ATAPI_CMD_READ_TRACK_INFORMATION]: { name: "READ TRACK INFORMATION", flags: ATAPI_CF_NEEDS_DISK },
   [ATAPI_CMD_REQUEST_SENSE]: { name: "REQUEST SENSE", flags: ATAPI_CF_NONE },
   [ATAPI_CMD_START_STOP_UNIT]: { name: "START STOP UNIT", flags: ATAPI_CF_NONE },
-  [ATAPI_CMD_TEST_UNIT_READY]: { name: "TEST UNIT READY", flags: ATAPI_CF_NEEDS_DISK }
+  [ATAPI_CMD_TEST_UNIT_READY]: { name: "TEST UNIT READY", flags: ATAPI_CF_NEEDS_DISK },
+  [ATAPI_CMD_REPORT_KEY]: { name: "REPORT KEY", flags: ATAPI_CF_NONE },
+  [ATAPI_CMD_READ_DISC_STRUCTURE]: { name: "READ DISC STRUCTURE", flags: ATAPI_CF_NEEDS_DISK }
 };
 var ATAPI_SIGNATURE_LO = 20;
 var ATAPI_SIGNATURE_HI = 235;
@@ -8447,7 +8800,11 @@ var ATAPI_SK_NOT_READY = 2;
 var ATAPI_SK_ILLEGAL_REQUEST = 5;
 var ATAPI_SK_UNIT_ATTENTION = 6;
 var ATAPI_ASC_INV_FIELD_IN_CMD_PACKET = 36;
+var ATAPI_ASC_MEDIUM_MAY_HAVE_CHANGED = 40;
 var ATAPI_ASC_MEDIUM_NOT_PRESENT = 58;
+var MEDIUM_CHANGED_NONE = 0;
+var MEDIUM_CHANGED_UNIT_ATTENTION = 1;
+var MEDIUM_CHANGED_NOT_PRESENT = 2;
 var LOG_DETAIL_REG_IO = 1;
 var LOG_DETAIL_IRQ = 2;
 var LOG_DETAIL_RW = 4;
@@ -8751,31 +9108,36 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
     if (LOG_DETAILS & LOG_DETAIL_REG_IO) {
       dbg_log(this.current_interface.name + ": write Features register: " + h(data), LOG_DISK);
     }
-    this.current_interface.features_reg = (this.current_interface.features_reg << 8 | data) & 65535;
+    this.master.features_reg = (this.master.features_reg << 8 | data) & 65535;
+    this.slave.features_reg = (this.slave.features_reg << 8 | data) & 65535;
   });
   cpu.io.register_write(this.command_base | ATA_REG_SECTOR, this, function(data) {
     if (LOG_DETAILS & LOG_DETAIL_REG_IO) {
       dbg_log(this.current_interface.name + ": write Sector Count register: " + h(data), LOG_DISK);
     }
-    this.current_interface.sector_count_reg = (this.current_interface.sector_count_reg << 8 | data) & 65535;
+    this.master.sector_count_reg = (this.master.sector_count_reg << 8 | data) & 65535;
+    this.slave.sector_count_reg = (this.slave.sector_count_reg << 8 | data) & 65535;
   });
   cpu.io.register_write(this.command_base | ATA_REG_LBA_LOW, this, function(data) {
     if (LOG_DETAILS & LOG_DETAIL_REG_IO) {
       dbg_log(this.current_interface.name + ": write LBA Low register: " + h(data), LOG_DISK);
     }
-    this.current_interface.lba_low_reg = (this.current_interface.lba_low_reg << 8 | data) & 65535;
+    this.master.lba_low_reg = (this.master.lba_low_reg << 8 | data) & 65535;
+    this.slave.lba_low_reg = (this.slave.lba_low_reg << 8 | data) & 65535;
   });
   cpu.io.register_write(this.command_base | ATA_REG_LBA_MID, this, function(data) {
     if (LOG_DETAILS & LOG_DETAIL_REG_IO) {
       dbg_log(this.current_interface.name + ": write LBA Mid register: " + h(data), LOG_DISK);
     }
-    this.current_interface.lba_mid_reg = (this.current_interface.lba_mid_reg << 8 | data) & 65535;
+    this.master.lba_mid_reg = (this.master.lba_mid_reg << 8 | data) & 65535;
+    this.slave.lba_mid_reg = (this.slave.lba_mid_reg << 8 | data) & 65535;
   });
   cpu.io.register_write(this.command_base | ATA_REG_LBA_HIGH, this, function(data) {
     if (LOG_DETAILS & LOG_DETAIL_REG_IO) {
       dbg_log(this.current_interface.name + ": write LBA High register: " + h(data), LOG_DISK);
     }
-    this.current_interface.lba_high_reg = (this.current_interface.lba_high_reg << 8 | data) & 65535;
+    this.master.lba_high_reg = (this.master.lba_high_reg << 8 | data) & 65535;
+    this.slave.lba_high_reg = (this.slave.lba_high_reg << 8 | data) & 65535;
   });
   cpu.io.register_write(this.command_base | ATA_REG_DEVICE, this, function(data) {
     const select_slave = data & ATA_DR_DEV;
@@ -8791,9 +9153,12 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
         this.current_interface = this.master;
       }
     }
-    this.current_interface.device_reg = data;
-    this.current_interface.is_lba = data >> 6 & 1;
-    this.current_interface.head = data & 15;
+    this.master.device_reg = data;
+    this.slave.device_reg = data;
+    this.master.is_lba = data >> 6 & 1;
+    this.slave.is_lba = data >> 6 & 1;
+    this.master.head = data & 15;
+    this.slave.head = data & 15;
   });
   cpu.io.register_write(this.command_base | ATA_REG_COMMAND, this, function(data) {
     if (LOG_DETAILS & LOG_DETAIL_REG_IO) {
@@ -9010,12 +9375,12 @@ function IDEInterface(channel, interface_nr, buffer, is_cd) {
   this.current_command = -1;
   this.write_dest = 0;
   this.last_io_id = 0;
-  this.in_progress_io_ids = /* @__PURE__ */ new Set();
+  this.in_progress_io_ids = /* @__PURE__ */ new Map();
   this.cancelled_io_ids = /* @__PURE__ */ new Set();
   this.current_atapi_command = -1;
   this.atapi_sense_key = 0;
   this.atapi_add_sense = 0;
-  this.medium_changed = false;
+  this.medium_changed = MEDIUM_CHANGED_NONE;
   this.set_disk_buffer(buffer);
   if (this.drive_connected) {
     dbg_log(`${this.name}: ${this.is_atapi ? "ATAPI CD-ROM" : "ATA HD"} device ready`, LOG_DISK);
@@ -9027,18 +9392,68 @@ IDEInterface.prototype.has_disk = function() {
 };
 IDEInterface.prototype.eject = function() {
   if (this.is_atapi && this.buffer) {
-    this.medium_changed = true;
+    this.medium_changed = MEDIUM_CHANGED_NOT_PRESENT;
     this.buffer = null;
     this.status_reg = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ | ATA_SR_COND;
-    this.error_reg = ATAPI_SK_UNIT_ATTENTION << 4;
     this.push_irq();
   }
 };
 IDEInterface.prototype.set_cdrom = function(buffer) {
   if (this.is_atapi && buffer) {
     this.set_disk_buffer(buffer);
-    this.medium_changed = true;
+    this.medium_changed = MEDIUM_CHANGED_NOT_PRESENT;
   }
+};
+var TRANSLATION_NONE = 0;
+var TRANSLATION_LBA = 1;
+var TRANSLATION_LARGE = 2;
+IDEInterface.prototype.get_disk_geometry = function() {
+  const mbr = this.buffer.byteLength >= 512 ? this.buffer.get_from_cache(0, 512) : void 0;
+  let geometry_mbr;
+  if (!mbr) {
+    dbg_log(this.name + ": warning: first sector not available, guessing the geometry from the disk size", LOG_DISK);
+  } else if (mbr[510] === 85 && mbr[511] === 170) {
+    for (let i = 0; i < 4; i++) {
+      const offset = 446 + i * 16;
+      const end_head = mbr[offset + 5];
+      const sectors2 = mbr[offset + 6] & 63;
+      const sector_count = (mbr[offset + 12] | mbr[offset + 13] << 8 | mbr[offset + 14] << 16 | mbr[offset + 15] << 24) >>> 0;
+      if (sector_count && end_head && sectors2) {
+        const heads2 = end_head + 1;
+        const cylinders2 = this.sector_count / (heads2 * sectors2) | 0;
+        if (cylinders2 >= 1 && cylinders2 <= 16383) {
+          geometry_mbr = { cylinders: cylinders2, heads: heads2, sectors: sectors2 };
+          break;
+        }
+      }
+    }
+  }
+  let cylinders;
+  let heads;
+  let sectors;
+  let translation;
+  if (geometry_mbr && geometry_mbr.heads <= 16) {
+    ({ cylinders, heads, sectors } = geometry_mbr);
+    translation = TRANSLATION_NONE;
+  } else {
+    heads = 16;
+    sectors = 63;
+    cylinders = this.sector_count / (heads * sectors) | 0;
+    if (cylinders > 16383) {
+      cylinders = 16383;
+    } else if (cylinders < 2) {
+      cylinders = 2;
+    }
+    if (!geometry_mbr && cylinders <= 1024) {
+      translation = TRANSLATION_NONE;
+    } else if (geometry_mbr && cylinders * 16 <= 131072) {
+      translation = TRANSLATION_LARGE;
+    } else {
+      translation = TRANSLATION_LBA;
+    }
+  }
+  dbg_log(this.name + ": geometry " + cylinders + "/" + heads + "/" + sectors + " translation " + ["none", "lba", "large"][translation], LOG_DISK);
+  return { cylinders, heads, sectors, translation };
 };
 IDEInterface.prototype.set_disk_buffer = function(buffer) {
   if (!buffer) {
@@ -9057,33 +9472,37 @@ IDEInterface.prototype.set_disk_buffer = function(buffer) {
   if (this.is_atapi) {
     this.head_count = 1;
     this.sectors_per_track = 2048;
+    this.cylinder_count = this.sector_count / this.head_count / this.sectors_per_track;
+    if (this.cylinder_count !== (this.cylinder_count | 0)) {
+      dbg_log(this.name + ": warning: rounding up cylinder count, choose different head number", LOG_DISK);
+      this.cylinder_count = Math.floor(this.cylinder_count);
+    }
   } else {
-    this.head_count = 16;
-    this.sectors_per_track = 63;
-  }
-  this.cylinder_count = this.sector_count / this.head_count / this.sectors_per_track;
-  if (this.cylinder_count !== (this.cylinder_count | 0)) {
-    dbg_log(this.name + ": warning: rounding up cylinder count, choose different head number", LOG_DISK);
-    this.cylinder_count = Math.floor(this.cylinder_count);
-  }
-  if (this.interface_nr === 0) {
+    const { cylinders, heads, sectors, translation } = this.get_disk_geometry();
+    this.cylinder_count = cylinders;
+    this.head_count = heads;
+    this.sectors_per_track = sectors;
     const rtc = this.cpu.devices.rtc;
+    const shift = (this.channel_nr * 2 + this.interface_nr) * 2;
     rtc.cmos_write(
       CMOS_BIOS_DISKTRANSFLAG,
-      // TODO: what is this doing, setting LBA translation?
-      rtc.cmos_read(CMOS_BIOS_DISKTRANSFLAG) | 1 << this.channel_nr * 4
+      rtc.cmos_read(CMOS_BIOS_DISKTRANSFLAG) & ~(3 << shift) | translation << shift
     );
-    rtc.cmos_write(CMOS_DISK_DATA, rtc.cmos_read(CMOS_DISK_DATA) & 15 | 240);
-    const drive_reg = this.channel_nr === 0 ? CMOS_DISK_DRIVE1_CYL : CMOS_DISK_DRIVE2_CYL;
-    rtc.cmos_write(drive_reg + 0, this.cylinder_count & 255);
-    rtc.cmos_write(drive_reg + 1, this.cylinder_count >> 8 & 255);
-    rtc.cmos_write(drive_reg + 2, this.head_count & 255);
-    rtc.cmos_write(drive_reg + 3, 255);
-    rtc.cmos_write(drive_reg + 4, 255);
-    rtc.cmos_write(drive_reg + 5, 200);
-    rtc.cmos_write(drive_reg + 6, this.cylinder_count & 255);
-    rtc.cmos_write(drive_reg + 7, this.cylinder_count >> 8 & 255);
-    rtc.cmos_write(drive_reg + 8, this.sectors_per_track & 255);
+    if (this.channel_nr === 0) {
+      const is_drive1 = this.interface_nr === 0;
+      rtc.cmos_write(CMOS_DISK_DATA, rtc.cmos_read(CMOS_DISK_DATA) | (is_drive1 ? 240 : 15));
+      rtc.cmos_write(is_drive1 ? CMOS_DISK_DRIVE1_TYPE : CMOS_DISK_DRIVE2_TYPE, 47);
+      const drive_reg = is_drive1 ? CMOS_DISK_DRIVE1_CYL : CMOS_DISK_DRIVE2_CYL;
+      rtc.cmos_write(drive_reg + 0, this.cylinder_count & 255);
+      rtc.cmos_write(drive_reg + 1, this.cylinder_count >> 8 & 255);
+      rtc.cmos_write(drive_reg + 2, this.head_count & 255);
+      rtc.cmos_write(drive_reg + 3, 255);
+      rtc.cmos_write(drive_reg + 4, 255);
+      rtc.cmos_write(drive_reg + 5, 192 | (this.head_count > 8 ? 1 : 0) << 3);
+      rtc.cmos_write(drive_reg + 6, this.cylinder_count & 255);
+      rtc.cmos_write(drive_reg + 7, this.cylinder_count >> 8 & 255);
+      rtc.cmos_write(drive_reg + 8, this.sectors_per_track & 255);
+    }
   }
   if (this.channel.cpu) {
     this.push_irq();
@@ -9210,7 +9629,6 @@ IDEInterface.prototype.ata_command = function(cmd) {
         this.data_end = 12;
         this.sector_count_reg = 1;
         this.status_reg = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
-        this.push_irq();
       } else {
         this.ata_abort_command();
       }
@@ -9229,6 +9647,9 @@ IDEInterface.prototype.ata_command = function(cmd) {
       this.sectors_per_drq = this.sector_count_reg & 255;
       this.status_reg = ATA_SR_DRDY | ATA_SR_DSC;
       this.push_irq();
+      break;
+    case ATA_CMD_READ_LOG_EXT:
+      this.ata_abort_command();
       break;
     case ATA_CMD_READ_DMA:
     case ATA_CMD_READ_DMA_EXT:
@@ -9251,7 +9672,7 @@ IDEInterface.prototype.ata_command = function(cmd) {
         }
         if (this.medium_changed) {
           this.error_reg |= 32;
-          this.medium_changed = false;
+          this.medium_changed = MEDIUM_CHANGED_NONE;
         }
         this.error_reg |= 64;
       }
@@ -9327,6 +9748,17 @@ IDEInterface.prototype.atapi_handle = function() {
   let dbg_log_extra;
   this.data_pointer = 0;
   this.current_atapi_command = cmd;
+  if (this.medium_changed && this.buffer && cmd !== ATAPI_CMD_REQUEST_SENSE && cmd !== ATAPI_CMD_INQUIRY) {
+    if (this.medium_changed === MEDIUM_CHANGED_NOT_PRESENT) {
+      this.medium_changed = MEDIUM_CHANGED_UNIT_ATTENTION;
+      this.atapi_check_condition_response(ATAPI_SK_NOT_READY, ATAPI_ASC_MEDIUM_NOT_PRESENT);
+    } else {
+      this.medium_changed = MEDIUM_CHANGED_NONE;
+      this.atapi_check_condition_response(ATAPI_SK_UNIT_ATTENTION, ATAPI_ASC_MEDIUM_MAY_HAVE_CHANGED);
+    }
+    this.push_irq();
+    return;
+  }
   if (cmd !== ATAPI_CMD_REQUEST_SENSE) {
     this.atapi_sense_key = 0;
     this.atapi_add_sense = 0;
@@ -9434,6 +9866,27 @@ IDEInterface.prototype.atapi_handle = function() {
       this.data_end = this.data_length;
       this.status_reg = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
       break;
+    case ATAPI_CMD_READ_FORMAT_CAPACITIES:
+      var count = this.sector_count - 1;
+      this.data_set(new Uint8Array([
+        0,
+        0,
+        0,
+        8,
+        // capacity list length
+        count >> 24 & 255,
+        count >> 16 & 255,
+        count >> 8 & 255,
+        count & 255,
+        2,
+        // formatted
+        this.sector_size >> 16 & 255,
+        this.sector_size >> 8 & 255,
+        this.sector_size & 255
+      ]));
+      this.data_end = this.data_length;
+      this.status_reg = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
+      break;
     case ATAPI_CMD_READ_10:
     case ATAPI_CMD_READ_12:
       do_dbg_log = false;
@@ -9453,11 +9906,14 @@ IDEInterface.prototype.atapi_handle = function() {
     case ATAPI_CMD_READ_TOC_PMA_ATIP:
       var length = this.data[8] | this.data[7] << 8;
       var format = this.data[9] >> 6;
-      dbg_log_extra = `${h(format, 2)} length=${length} ${!!(this.data[1] & 2)} ${h(this.data[6])}`;
+      const toc_msf = (this.data[1] & 2) !== 0;
+      dbg_log_extra = `${h(format, 2)} length=${length} ${toc_msf} ${h(this.data[6])}`;
       this.data_allocate(length);
       this.data_end = this.data_length;
       if (format === 0) {
-        const sector_count = this.sector_count;
+        const addr = (lba) => toc_msf ? [0, (lba + 150) / (75 * 60) | 0, ((lba + 150) / 75 | 0) % 60, (lba + 150) % 75] : [lba >> 24 & 255, lba >> 16 & 255, lba >> 8 & 255, lba & 255];
+        const start = addr(0);
+        const leadout = addr(this.sector_count);
         this.data.set(new Uint8Array([
           0,
           18,
@@ -9470,19 +9926,19 @@ IDEInterface.prototype.atapi_handle = function() {
           1,
           // track number
           0,
-          0,
-          0,
-          0,
-          0,
+          start[0],
+          start[1],
+          start[2],
+          start[3],
           0,
           22,
           170,
           // track number
           0,
-          sector_count >> 24,
-          sector_count >> 16 & 255,
-          sector_count >> 8 & 255,
-          sector_count & 255
+          leadout[0],
+          leadout[1],
+          leadout[2],
+          leadout[3]
         ]));
       } else if (format === 1) {
         this.data.set(new Uint8Array([
@@ -9549,7 +10005,7 @@ IDEInterface.prototype.atapi_handle = function() {
       dbg_log_extra = `Immed=${h(this.data[1] & 1)} LoEj/Start=${h(loej_start)}`;
       if (this.buffer && loej_start === 2) {
         dbg_log_extra += ": disk ejected";
-        this.medium_changed = true;
+        this.medium_changed = MEDIUM_CHANGED_NOT_PRESENT;
         this.buffer = null;
       }
       this.status_reg = ATA_SR_DRDY | ATA_SR_DSC;
@@ -9558,6 +10014,8 @@ IDEInterface.prototype.atapi_handle = function() {
       break;
     case ATAPI_CMD_PAUSE:
     case ATAPI_CMD_GET_EVENT_STATUS_NOTIFICATION:
+    case ATAPI_CMD_REPORT_KEY:
+    case ATAPI_CMD_READ_DISC_STRUCTURE:
       dbg_log_extra = "unimplemented";
       this.atapi_check_condition_response(ATAPI_SK_ILLEGAL_REQUEST, ATAPI_ASC_INV_FIELD_IN_CMD_PACKET);
       break;
@@ -10040,7 +10498,7 @@ IDEInterface.prototype.do_ata_write_sectors_dma = function() {
     if (LOG_DETAILS & LOG_DETAIL_RW_DMA) {
       dbg_log(this.name + ": DMA write transfer dest=" + h(prd_addr) + " prd_count=" + h(prd_count), LOG_DISK);
     }
-    var slice = this.cpu.mem8.subarray(prd_addr, prd_addr + prd_count);
+    var slice = this.cpu.read_blob(prd_addr, prd_count);
     dbg_assert(slice.length === prd_count);
     buffer.set(slice, offset);
     offset += prd_count;
@@ -10410,7 +10868,8 @@ IDEInterface.prototype.report_write = function(byte_count) {
 };
 IDEInterface.prototype.read_buffer = function(start, length, callback) {
   const id = this.last_io_id++;
-  this.in_progress_io_ids.add(id);
+  const abort = new AbortController();
+  this.in_progress_io_ids.set(id, abort);
   this.buffer.get(start, length, (data) => {
     if (this.cancelled_io_ids.delete(id)) {
       dbg_assert(!this.in_progress_io_ids.has(id));
@@ -10419,11 +10878,12 @@ IDEInterface.prototype.read_buffer = function(start, length, callback) {
     const removed = this.in_progress_io_ids.delete(id);
     dbg_assert(removed);
     callback(data);
-  });
+  }, { signal: abort.signal });
 };
 IDEInterface.prototype.cancel_io_operations = function() {
-  for (const id of this.in_progress_io_ids) {
+  for (const [id, abort] of this.in_progress_io_ids) {
     this.cancelled_io_ids.add(id);
+    abort.abort();
   }
   this.in_progress_io_ids.clear();
 };
@@ -10489,2506 +10949,30 @@ IDEInterface.prototype.set_state = function(state) {
   this.data32 = new Int32Array(this.data.buffer);
   this.buffer && this.buffer.set_state(state[28]);
   this.drive_connected = this.is_atapi || this.buffer;
-  this.medium_changed = false;
-};
-
-// src/lapic_stub.js
-var LAPIC_ID = 32;
-var LAPIC_VERSION = 48;
-var LAPIC_TPR = 128;
-var LAPIC_EOI = 176;
-var LAPIC_LDR = 208;
-var LAPIC_DFR = 224;
-var LAPIC_SVR = 240;
-var LAPIC_ESR = 640;
-var LAPIC_ICR_LO = 768;
-var LAPIC_ICR_HI = 784;
-var LAPIC_LVT_TIMER = 800;
-var LAPIC_LVT_THERMAL = 816;
-var LAPIC_LVT_PERF = 832;
-var LAPIC_LVT_LINT0 = 848;
-var LAPIC_LVT_LINT1 = 864;
-var LAPIC_LVT_ERROR = 880;
-var LAPIC_TIMER_ICR = 896;
-var LAPIC_TIMER_CCR = 912;
-var LAPIC_TIMER_DCR = 992;
-var F_APIC_ID = 0;
-var F_TIMER_DIVIDER = 1;
-var F_TIMER_DIVIDER_SHIFT = 2;
-var F_TIMER_INITIAL_COUNT = 3;
-var F_TIMER_CURRENT_COUNT = 4;
-var F_TIMER_LAST_TICK_BYTE = 24;
-var F_LVT_TIMER = 8;
-var F_LVT_PERF = 9;
-var F_LVT_INT0 = 10;
-var F_LVT_INT1 = 11;
-var F_LVT_ERROR = 12;
-var F_TPR = 13;
-var F_ICR0 = 14;
-var F_ICR1 = 15;
-var F_IRR_BASE = 16;
-var F_ISR_BASE = 24;
-var F_TMR_BASE = 32;
-var F_SVR = 40;
-var F_DFR = 41;
-var F_LDR = 42;
-var F_ERROR = 43;
-var F_READ_ERROR = 44;
-var F_LVT_THERMAL = 45;
-var IOAPIC_CONFIG_MASKED = 65536;
-var APIC_TIMER_FREQ = 1 * 1e3 * 1e3;
-var APIC_TIMER_MODE_MASK = 3 << 17;
-var APIC_TIMER_MODE_PERIODIC = 1 << 17;
-function lapic_read32(apic32, apicF64, offset) {
-  switch (offset) {
-    case LAPIC_ID:
-      return apic32[F_APIC_ID];
-    case LAPIC_VERSION:
-      return 327700;
-    // same as Rust
-    case LAPIC_TPR:
-      return apic32[F_TPR];
-    case LAPIC_EOI:
-      return 0;
-    // write-only
-    case LAPIC_LDR:
-      return apic32[F_LDR];
-    case LAPIC_DFR:
-      return apic32[F_DFR];
-    case LAPIC_SVR:
-      return apic32[F_SVR];
-    // ISR registers 0x100..0x170
-    case 256:
-    case 272:
-    case 288:
-    case 304:
-    case 320:
-    case 336:
-    case 352:
-    case 368:
-      return apic32[F_ISR_BASE + (offset - 256 >> 4)];
-    // TMR registers 0x180..0x1F0
-    case 384:
-    case 400:
-    case 416:
-    case 432:
-    case 448:
-    case 464:
-    case 480:
-    case 496:
-      return apic32[F_TMR_BASE + (offset - 384 >> 4)];
-    // IRR registers 0x200..0x270
-    case 512:
-    case 528:
-    case 544:
-    case 560:
-    case 576:
-    case 592:
-    case 608:
-    case 624:
-      return apic32[F_IRR_BASE + (offset - 512 >> 4)];
-    case LAPIC_ESR:
-      return apic32[F_READ_ERROR];
-    case LAPIC_ICR_LO:
-      return apic32[F_ICR0];
-    case LAPIC_ICR_HI:
-      return apic32[F_ICR1];
-    case LAPIC_LVT_TIMER:
-      return apic32[F_LVT_TIMER];
-    case LAPIC_LVT_THERMAL:
-      return apic32[F_LVT_THERMAL];
-    case LAPIC_LVT_PERF:
-      return apic32[F_LVT_PERF];
-    case LAPIC_LVT_LINT0:
-      return apic32[F_LVT_INT0];
-    case LAPIC_LVT_LINT1:
-      return apic32[F_LVT_INT1];
-    case LAPIC_LVT_ERROR:
-      return apic32[F_LVT_ERROR];
-    case LAPIC_TIMER_DCR:
-      return apic32[F_TIMER_DIVIDER];
-    case LAPIC_TIMER_ICR:
-      return apic32[F_TIMER_INITIAL_COUNT];
-    case LAPIC_TIMER_CCR: {
-      const now = v86.microtick();
-      const last_tick = apicF64[0];
-      if (last_tick > now) return apic32[F_TIMER_INITIAL_COUNT];
-      const diff = now - last_tick;
-      const shift = apic32[F_TIMER_DIVIDER_SHIFT];
-      const diff_in_ticks = diff * APIC_TIMER_FREQ / (1 << shift) >>> 0;
-      const initial = apic32[F_TIMER_INITIAL_COUNT] >>> 0;
-      if (diff_in_ticks < initial) {
-        return initial - diff_in_ticks | 0;
-      }
-      const mode = apic32[F_LVT_TIMER] & APIC_TIMER_MODE_MASK;
-      if (mode === APIC_TIMER_MODE_PERIODIC) {
-        return initial - diff_in_ticks % (initial + 1) | 0;
-      }
-      return 0;
-    }
-    default:
-      dbg_log("LAPIC stub: unhandled read offset 0x" + offset.toString(16));
-      return 0;
-  }
-}
-function register_get_highest_bit(apic32, base_index) {
-  for (let i = 7; i >= 0; i--) {
-    const word = apic32[base_index + i] >>> 0;
-    if (word !== 0) {
-      return i << 5 | 31 - Math.clz32(word);
-    }
-  }
-  return -1;
-}
-function register_get_bit(apic32, base_index, bit) {
-  return (apic32[base_index + (bit >> 5)] & 1 << (bit & 31)) !== 0;
-}
-function register_set_bit(apic32, base_index, bit) {
-  apic32[base_index + (bit >> 5)] |= 1 << (bit & 31);
-}
-function register_clear_bit(apic32, base_index, bit) {
-  apic32[base_index + (bit >> 5)] &= ~(1 << (bit & 31));
-}
-function lapic_write32(cpu, apic32, apicF64, offset, value) {
-  switch (offset) {
-    case LAPIC_ID:
-      apic32[F_APIC_ID] = value;
-      break;
-    case LAPIC_VERSION:
-      break;
-    case LAPIC_TPR:
-      apic32[F_TPR] = value & 255;
-      break;
-    case LAPIC_EOI: {
-      const highest = register_get_highest_bit(apic32, F_ISR_BASE);
-      if (highest >= 0) {
-        register_clear_bit(apic32, F_ISR_BASE, highest);
-      }
-      break;
-    }
-    case LAPIC_LDR:
-      apic32[F_LDR] = value & 4278190080;
-      break;
-    case LAPIC_DFR:
-      apic32[F_DFR] = value | 268435455;
-      break;
-    case LAPIC_SVR:
-      apic32[F_SVR] = value;
-      break;
-    case LAPIC_ESR:
-      apic32[F_READ_ERROR] = apic32[F_ERROR];
-      apic32[F_ERROR] = 0;
-      break;
-    case LAPIC_ICR_LO: {
-      const vector = value & 255;
-      const delivery_mode = value >> 8 & 7;
-      const destination_shorthand = value >> 18 & 3;
-      let cleared = value & ~(1 << 12);
-      apic32[F_ICR0] = cleared;
-      if (destination_shorthand === 1 || destination_shorthand === 2) {
-        if (delivery_mode === 0 && vector >= 16 && vector !== 255) {
-          if (!register_get_bit(apic32, F_IRR_BASE, vector)) {
-            register_set_bit(apic32, F_IRR_BASE, vector);
-          }
-          cpu.handle_irqs();
-        }
-      }
-      break;
-    }
-    case LAPIC_ICR_HI:
-      apic32[F_ICR1] = value;
-      break;
-    case LAPIC_LVT_TIMER:
-      apic32[F_LVT_TIMER] = value;
-      break;
-    case LAPIC_LVT_THERMAL:
-      apic32[F_LVT_THERMAL] = value;
-      break;
-    case LAPIC_LVT_PERF:
-      apic32[F_LVT_PERF] = value;
-      break;
-    case LAPIC_LVT_LINT0:
-      apic32[F_LVT_INT0] = value;
-      break;
-    case LAPIC_LVT_LINT1:
-      apic32[F_LVT_INT1] = value;
-      break;
-    case LAPIC_LVT_ERROR:
-      apic32[F_LVT_ERROR] = value;
-      break;
-    case LAPIC_TIMER_DCR: {
-      apic32[F_TIMER_DIVIDER] = value;
-      const divide_shift = value & 3 | (value & 8) >> 1;
-      apic32[F_TIMER_DIVIDER_SHIFT] = divide_shift === 7 ? 0 : divide_shift + 1;
-      break;
-    }
-    case LAPIC_TIMER_ICR: {
-      apic32[F_TIMER_INITIAL_COUNT] = value;
-      apic32[F_TIMER_CURRENT_COUNT] = value;
-      apicF64[0] = v86.microtick();
-      break;
-    }
-    case LAPIC_TIMER_CCR:
-      break;
-    default:
-      dbg_log("LAPIC stub: unhandled write offset 0x" + offset.toString(16) + " value=0x" + (value >>> 0).toString(16));
-      break;
-  }
-}
-function register_lapic_mmio(cpu, io) {
-  const apic_base_addr = cpu.get_apic_addr();
-  const wasm_buf = cpu.wasm_memory.buffer;
-  const apic32 = new Int32Array(wasm_buf, apic_base_addr, 46);
-  const apicF64 = new Float64Array(wasm_buf, apic_base_addr + F_TIMER_LAST_TICK_BYTE, 1);
-  if (apic32[F_SVR] === 0) {
-    apic32[F_SVR] = 254;
-  }
-  if (apic32[F_LVT_TIMER] === 0) {
-    apic32[F_LVT_TIMER] = IOAPIC_CONFIG_MASKED;
-  }
-  io.mmap_register(
-    4276092928,
-    MMAP_BLOCK_SIZE,
-    // 0x20000 = 128 KB (minimum MMIO block)
-    // read8
-    function lapic_read8(addr) {
-      const offset = addr & 4095;
-      const aligned = offset & ~3;
-      const val32 = lapic_read32(apic32, apicF64, aligned);
-      return val32 >>> 8 * (offset & 3) & 255;
-    },
-    // write8 — LAPIC registers are 32-bit; byte writes are unusual, ignore
-    function lapic_write8(addr, value) {
-    },
-    // read32
-    function lapic_read32_handler(addr) {
-      const offset = addr & 4095;
-      return lapic_read32(apic32, apicF64, offset) | 0;
-    },
-    // write32
-    function lapic_write32_handler(addr, value) {
-      const offset = addr & 4095;
-      lapic_write32(cpu, apic32, apicF64, offset, value);
-    }
-  );
-  dbg_log("LAPIC MMIO stub registered at 0xFEE00000 (JS fallback)");
-}
-
-// src/ahci_protocol.js
-var FIS_TYPE_REG_D2H = 52;
-var FIS_TYPE_DEV_BITS = 161;
-var ATA_CMD_READ_DMA2 = 200;
-var ATA_CMD_READ_DMA_EXT2 = 37;
-var ATA_CMD_WRITE_DMA2 = 202;
-var ATA_CMD_WRITE_DMA_EXT2 = 53;
-var ATA_CMD_READ_FPDMA = 96;
-var ATA_CMD_WRITE_FPDMA = 97;
-var ATA_CMD_IDENTIFY = 236;
-var ATA_CMD_IDENTIFY_PACKET = 161;
-var ATA_CMD_READ_SECTORS2 = 32;
-var ATA_CMD_READ_SECTORS_EXT2 = 36;
-var ATA_CMD_WRITE_SECTORS2 = 48;
-var ATA_CMD_WRITE_SECTORS_EXT2 = 52;
-var ATA_CMD_FLUSH_CACHE2 = 231;
-var ATA_CMD_FLUSH_CACHE_EXT2 = 234;
-var ATA_STATUS_ERR = 1 << 0;
-var ATA_STATUS_DRQ = 1 << 3;
-var ATA_STATUS_DSC = 1 << 4;
-var ATA_STATUS_DF = 1 << 5;
-var ATA_STATUS_DRDY = 1 << 6;
-var ATA_STATUS_BSY = 1 << 7;
-var CMD_HDR_WRITE = 1 << 6;
-var CMD_HDR_ATAPI = 1 << 5;
-var CMD_HDR_RESET = 1 << 8;
-var CMD_HDR_BIST = 1 << 9;
-var CMD_HDR_CLR_BSY = 1 << 10;
-var AHCICommandHeader = class {
-  constructor(slot, buffer, offset) {
-    this.slot = slot;
-    this.buffer = buffer;
-    this.offset = offset;
-  }
-  // Command and Control flags (bits 0-15)
-  get flags() {
-    return this.buffer[this.offset] | this.buffer[this.offset + 1] << 8;
-  }
-  set flags(value) {
-    this.buffer[this.offset] = value & 255;
-    this.buffer[this.offset + 1] = value >> 8 & 255;
-  }
-  // Command FIS length in DWORDs (bits 0-4 of first byte)
-  get cfl() {
-    return this.flags & 31;
-  }
-  // Physical Region Descriptor Table Length (bytes 2-3)
-  get prdtl() {
-    return this.buffer[this.offset + 2] | this.buffer[this.offset + 3] << 8;
-  }
-  set prdtl(value) {
-    this.buffer[this.offset + 2] = value & 255;
-    this.buffer[this.offset + 3] = value >> 8 & 255;
-  }
-  // Physical Region Descriptor Byte Count (bytes 4-7)
-  get prdbc() {
-    return this.buffer[this.offset + 4] | this.buffer[this.offset + 5] << 8 | this.buffer[this.offset + 6] << 16 | this.buffer[this.offset + 7] << 24;
-  }
-  set prdbc(value) {
-    this.buffer[this.offset + 4] = value & 255;
-    this.buffer[this.offset + 5] = value >> 8 & 255;
-    this.buffer[this.offset + 6] = value >> 16 & 255;
-    this.buffer[this.offset + 7] = value >> 24 & 255;
-  }
-  // Command Table Base Address (bytes 8-15, 64-bit)
-  get ctba() {
-    const low = this.buffer[this.offset + 8] | this.buffer[this.offset + 9] << 8 | this.buffer[this.offset + 10] << 16 | this.buffer[this.offset + 11] << 24;
-    const high = this.buffer[this.offset + 12] | this.buffer[this.offset + 13] << 8 | this.buffer[this.offset + 14] << 16 | this.buffer[this.offset + 15] << 24;
-    return { low, high };
-  }
-  set ctba(value) {
-    this.buffer[this.offset + 8] = value.low & 255;
-    this.buffer[this.offset + 9] = value.low >> 8 & 255;
-    this.buffer[this.offset + 10] = value.low >> 16 & 255;
-    this.buffer[this.offset + 11] = value.low >> 24 & 255;
-    this.buffer[this.offset + 12] = value.high & 255;
-    this.buffer[this.offset + 13] = value.high >> 8 & 255;
-    this.buffer[this.offset + 14] = value.high >> 16 & 255;
-    this.buffer[this.offset + 15] = value.high >> 24 & 255;
-  }
-};
-var PRDTEntry = class {
-  constructor(buffer, offset) {
-    this.buffer = buffer;
-    this.offset = offset;
-  }
-  // Data Base Address (bytes 0-7, 64-bit)
-  get dba() {
-    const low = this.buffer[this.offset + 0] | this.buffer[this.offset + 1] << 8 | this.buffer[this.offset + 2] << 16 | this.buffer[this.offset + 3] << 24;
-    const high = this.buffer[this.offset + 4] | this.buffer[this.offset + 5] << 8 | this.buffer[this.offset + 6] << 16 | this.buffer[this.offset + 7] << 24;
-    return { low, high };
-  }
-  // Data Byte Count (bytes 12-15)
-  get dbc() {
-    const value = this.buffer[this.offset + 12] | this.buffer[this.offset + 13] << 8 | this.buffer[this.offset + 14] << 16 | this.buffer[this.offset + 15] << 24;
-    return (value & 4194303) + 1;
-  }
-  // Interrupt on Completion
-  get i() {
-    return !!(this.buffer[this.offset + 15] & 128);
-  }
-};
-var RegisterFIS_H2D = class {
-  constructor(buffer, offset) {
-    this.buffer = buffer;
-    this.offset = offset;
-  }
-  get fis_type() {
-    return this.buffer[this.offset + 0];
-  }
-  get flags() {
-    return this.buffer[this.offset + 1];
-  }
-  get command() {
-    return this.buffer[this.offset + 2];
-  }
-  get features() {
-    return this.buffer[this.offset + 3];
-  }
-  get lba_low() {
-    return this.buffer[this.offset + 4];
-  }
-  get lba_mid() {
-    return this.buffer[this.offset + 5];
-  }
-  get lba_high() {
-    return this.buffer[this.offset + 6];
-  }
-  get device() {
-    return this.buffer[this.offset + 7];
-  }
-  get lba_low_exp() {
-    return this.buffer[this.offset + 8];
-  }
-  get lba_mid_exp() {
-    return this.buffer[this.offset + 9];
-  }
-  get lba_high_exp() {
-    return this.buffer[this.offset + 10];
-  }
-  get features_exp() {
-    return this.buffer[this.offset + 11];
-  }
-  get count() {
-    return this.buffer[this.offset + 12] | this.buffer[this.offset + 13] << 8;
-  }
-  get control() {
-    return this.buffer[this.offset + 15];
-  }
-  // Get 48-bit LBA
-  get lba48() {
-    return this.lba_low | this.lba_mid << 8 | this.lba_high << 16 | this.lba_low_exp << 24 | this.lba_mid_exp << 32 | this.lba_high_exp << 40;
-  }
-  // Get 28-bit LBA  
-  get lba28() {
-    return this.lba_low | this.lba_mid << 8 | this.lba_high << 16 | (this.device & 15) << 24;
-  }
-  // Check if this is a command FIS (C bit set)
-  get is_command() {
-    return !!(this.flags & 128);
-  }
-};
-var RegisterFIS_D2H = class {
-  constructor(buffer, offset) {
-    this.buffer = buffer;
-    this.offset = offset;
-  }
-  set fis_type(value) {
-    this.buffer[this.offset + 0] = value;
-  }
-  set flags(value) {
-    this.buffer[this.offset + 1] = value;
-  }
-  set status(value) {
-    this.buffer[this.offset + 2] = value;
-  }
-  set error(value) {
-    this.buffer[this.offset + 3] = value;
-  }
-  set lba_low(value) {
-    this.buffer[this.offset + 4] = value;
-  }
-  set lba_mid(value) {
-    this.buffer[this.offset + 5] = value;
-  }
-  set lba_high(value) {
-    this.buffer[this.offset + 6] = value;
-  }
-  set device(value) {
-    this.buffer[this.offset + 7] = value;
-  }
-  set lba_low_exp(value) {
-    this.buffer[this.offset + 8] = value;
-  }
-  set lba_mid_exp(value) {
-    this.buffer[this.offset + 9] = value;
-  }
-  set lba_high_exp(value) {
-    this.buffer[this.offset + 10] = value;
-  }
-  set count(value) {
-    this.buffer[this.offset + 12] = value & 255;
-    this.buffer[this.offset + 13] = value >> 8 & 255;
-  }
-  // Clear the FIS buffer
-  clear() {
-    for (let i = 0; i < 20; i++) {
-      this.buffer[this.offset + i] = 0;
-    }
-  }
-  // Create successful command completion FIS
-  set_success(lba, count) {
-    this.clear();
-    this.fis_type = FIS_TYPE_REG_D2H;
-    this.flags = 64;
-    this.status = ATA_STATUS_DRDY | ATA_STATUS_DSC;
-    this.error = 0;
-    if (typeof lba === "number") {
-      this.lba_low = lba & 255;
-      this.lba_mid = lba >> 8 & 255;
-      this.lba_high = lba >> 16 & 255;
-      this.lba_low_exp = lba >> 24 & 255;
-      this.lba_mid_exp = lba >> 32 & 255;
-      this.lba_high_exp = lba >> 40 & 255;
-    }
-    if (typeof count === "number") {
-      this.count = count;
-    }
-  }
-  // Create error FIS
-  set_error(error_code, status = ATA_STATUS_DRDY | ATA_STATUS_ERR) {
-    this.clear();
-    this.fis_type = FIS_TYPE_REG_D2H;
-    this.flags = 64;
-    this.status = status;
-    this.error = error_code;
-  }
-};
-var AHCICommandProcessor = class {
-  constructor(controller, port_num) {
-    this.controller = controller;
-    this.port_num = port_num;
-    this.port = controller.ports[port_num];
-    this.disk_size = 1024 * 1024 * 1024;
-    this.sector_size = 512;
-    this.virtual_disk = null;
-    this.smp_memory_manager = controller.smp_memory_manager;
-    this.dma_manager = controller.dma_manager;
-    dbg_log("AHCI Command Processor initialized for port " + port_num, LOG_DISK);
-  }
-  /**
-   * Process a command synchronously — reads FIS, executes ATA command against the
-   * RAM-backed virtual disk, writes results back to guest memory, and calls
-   * complete_command_success/error — all in the same call stack, before returning.
-   *
-   * This is required for correct operation inside v86: the x86 guest busy-polls
-   * port->ci in a while(1) loop (ahci.c:681).  v86 is a single-threaded JS
-   * runtime — a Promise/setTimeout-based completion path can never fire while the
-   * CPU simulation loop is running, causing the guest to spin forever.
-   *
-   * The async process_command() path is kept as a fallback for future network-
-   * backed storage (e.g. Durable Objects), but the default path is sync.
-   *
-   * @param {number} slot - Command slot number
-   */
-  process_command_sync(slot) {
-    dbg_log("AHCI Port " + this.port_num + ": [sync] Processing command slot " + slot, LOG_DISK);
-    try {
-      const cmd_header = this.get_command_header(slot);
-      if (!cmd_header) {
-        dbg_log("AHCI Port " + this.port_num + ": Invalid command header for slot " + slot, LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        return;
-      }
-      const cmd_table = this.get_command_table(cmd_header);
-      if (!cmd_table) {
-        dbg_log("AHCI Port " + this.port_num + ": Invalid command table for slot " + slot, LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        return;
-      }
-      const cmd_fis = new RegisterFIS_H2D(cmd_table, 0);
-      if (!cmd_fis.is_command) {
-        dbg_log("AHCI Port " + this.port_num + ": Not a command FIS in slot " + slot, LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        return;
-      }
-      this.execute_ata_command_sync(slot, cmd_fis, cmd_header);
-    } catch (error) {
-      dbg_log("AHCI Port " + this.port_num + ": Error in sync command slot " + slot + ": " + error.message, LOG_DISK);
-      this.complete_command_with_error(slot, 4);
-    }
-  }
-  /**
-   * Execute ATA command synchronously.
-   * @param {number} slot
-   * @param {RegisterFIS_H2D} cmd_fis
-   * @param {AHCICommandHeader} cmd_header
-   */
-  execute_ata_command_sync(slot, cmd_fis, cmd_header) {
-    const command = cmd_fis.command;
-    dbg_log("AHCI Port " + this.port_num + ": [sync] ATA command " + h(command) + " slot " + slot, LOG_DISK);
-    switch (command) {
-      case ATA_CMD_IDENTIFY:
-      case ATA_CMD_IDENTIFY_PACKET:
-        this.cmd_identify_sync(slot, cmd_header);
-        break;
-      case ATA_CMD_READ_DMA2:
-      case ATA_CMD_READ_DMA_EXT2:
-      case ATA_CMD_READ_SECTORS2:
-      case ATA_CMD_READ_SECTORS_EXT2:
-        this.cmd_read_dma_sync(slot, cmd_fis, cmd_header);
-        break;
-      case ATA_CMD_WRITE_DMA2:
-      case ATA_CMD_WRITE_DMA_EXT2:
-      case ATA_CMD_WRITE_SECTORS2:
-      case ATA_CMD_WRITE_SECTORS_EXT2:
-        this.cmd_write_dma_sync(slot, cmd_fis, cmd_header);
-        break;
-      case ATA_CMD_READ_FPDMA:
-      case ATA_CMD_WRITE_FPDMA:
-        if (command === ATA_CMD_READ_FPDMA) {
-          this.cmd_read_dma_sync(slot, cmd_fis, cmd_header);
-        } else {
-          this.cmd_write_dma_sync(slot, cmd_fis, cmd_header);
-        }
-        break;
-      case ATA_CMD_FLUSH_CACHE2:
-      case ATA_CMD_FLUSH_CACHE_EXT2:
-        this.complete_command_success(slot);
-        break;
-      default:
-        dbg_log("AHCI Port " + this.port_num + ": Unsupported ATA command " + h(command), LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        break;
-    }
-  }
-  /**
-   * IDENTIFY DEVICE — synchronous version.
-   */
-  cmd_identify_sync(slot, cmd_header) {
-    dbg_log("AHCI Port " + this.port_num + ": [sync] IDENTIFY DEVICE", LOG_DISK);
-    const identify_data = new Uint16Array(256);
-    const disk_sectors = Math.floor(this.disk_size / this.sector_size);
-    identify_data[0] = 64;
-    identify_data[1] = 16383;
-    identify_data[3] = 16;
-    identify_data[6] = 63;
-    identify_data[10] = 30264;
-    identify_data[11] = 13889;
-    identify_data[12] = 18499;
-    identify_data[13] = 18756;
-    identify_data[14] = 26995;
-    identify_data[15] = 27424;
-    identify_data[16] = 8224;
-    identify_data[17] = 8224;
-    identify_data[18] = 8224;
-    identify_data[19] = 8224;
-    identify_data[27] = 30264;
-    identify_data[28] = 13856;
-    identify_data[29] = 16712;
-    identify_data[30] = 17225;
-    identify_data[31] = 8260;
-    identify_data[32] = 26995;
-    identify_data[33] = 27424;
-    identify_data[34] = 8224;
-    identify_data[35] = 8224;
-    identify_data[36] = 8224;
-    identify_data[37] = 8224;
-    identify_data[38] = 8224;
-    identify_data[39] = 8224;
-    identify_data[40] = 8224;
-    identify_data[41] = 8224;
-    identify_data[42] = 8224;
-    identify_data[43] = 8224;
-    identify_data[44] = 8224;
-    identify_data[45] = 8224;
-    identify_data[46] = 8224;
-    identify_data[47] = 32769;
-    identify_data[49] = 512;
-    identify_data[53] = 6;
-    identify_data[60] = disk_sectors & 65535;
-    identify_data[61] = disk_sectors >> 16 & 65535;
-    identify_data[76] = 2;
-    identify_data[77] = 0;
-    identify_data[80] = 126;
-    identify_data[83] = 16384;
-    identify_data[86] = 16384;
-    identify_data[100] = disk_sectors & 65535;
-    identify_data[101] = disk_sectors >> 16 & 65535;
-    identify_data[102] = 0;
-    identify_data[103] = 0;
-    const identify_bytes = new Uint8Array(identify_data.buffer);
-    const prdt_entries = this.get_prdt_entries(cmd_header);
-    if (prdt_entries.length > 0) {
-      const entry = prdt_entries[0];
-      const dest_addr = entry.dba.low;
-      const xfer_size = Math.min(512, entry.dbc);
-      this.controller.cpu.dma_write(dest_addr, identify_bytes, xfer_size);
-      cmd_header.prdbc = xfer_size;
-    }
-    this.complete_command_success(slot);
-  }
-  /**
-   * READ DMA — synchronous, directly accesses virtual_disk.data buffer.
-   *
-   * DMA transfer capping (AHCI spec §4.2.3.3):
-   *   Each PRDT entry's DBC field specifies the maximum byte count the HBA
-   *   may write to the address in DBA.  The total bytes transferred across
-   *   all PRDT entries must not exceed the command's sector count × 512.
-   *   Per-entry DBC is the hard upper bound.
-   */
-  cmd_read_dma_sync(slot, cmd_fis, cmd_header) {
-    const is_ext = cmd_fis.command === ATA_CMD_READ_DMA_EXT2 || cmd_fis.command === ATA_CMD_READ_FPDMA || cmd_fis.command === ATA_CMD_READ_SECTORS_EXT2;
-    const lba = is_ext ? cmd_fis.lba48 : cmd_fis.lba28;
-    const count = cmd_fis.count === 0 ? is_ext ? 65536 : 256 : cmd_fis.count;
-    dbg_log("AHCI Port " + this.port_num + ": [sync] READ LBA=" + lba + " count=" + count, LOG_DISK);
-    const disk = this.virtual_disk;
-    if (!disk || !disk.data) {
-      dbg_log("AHCI Port " + this.port_num + ": No RAM disk for READ DMA", LOG_DISK);
-      this.complete_command_with_error(slot, 4);
-      return;
-    }
-    const disk_offset = lba * this.sector_size;
-    const transfer_size = count * this.sector_size;
-    const cpu = this.controller.cpu;
-    const prdt_entries = this.get_prdt_entries(cmd_header);
-    let transferred = 0;
-    let disk_pos = disk_offset;
-    for (const entry of prdt_entries) {
-      const entry_limit = entry.dbc;
-      const remaining = transfer_size - transferred;
-      const size = Math.min(entry_limit, remaining);
-      if (size <= 0) break;
-      const memory_addr = entry.dba.low;
-      const src_end = Math.min(disk_pos + size, disk.data.length);
-      const copy_len = src_end - disk_pos;
-      if (copy_len > 0) {
-        cpu.dma_write(memory_addr, disk.data.subarray(disk_pos, src_end), copy_len);
-      }
-      if (copy_len < size) {
-        const zeros = new Uint8Array(size - copy_len);
-        cpu.dma_write(memory_addr + copy_len, zeros);
-      }
-      transferred += size;
-      disk_pos += size;
-      if (transferred >= transfer_size) break;
-    }
-    cmd_header.prdbc = transferred;
-    this.complete_command_success(slot, lba, count);
-  }
-  /**
-   * WRITE DMA — synchronous, directly accesses virtual_disk.data buffer.
-   *
-   * Per-entry DBC capping applies symmetrically to writes.
-   */
-  cmd_write_dma_sync(slot, cmd_fis, cmd_header) {
-    const is_ext = cmd_fis.command === ATA_CMD_WRITE_DMA_EXT2 || cmd_fis.command === ATA_CMD_WRITE_FPDMA || cmd_fis.command === ATA_CMD_WRITE_SECTORS_EXT2;
-    const lba = is_ext ? cmd_fis.lba48 : cmd_fis.lba28;
-    const count = cmd_fis.count === 0 ? is_ext ? 65536 : 256 : cmd_fis.count;
-    dbg_log("AHCI Port " + this.port_num + ": [sync] WRITE LBA=" + lba + " count=" + count, LOG_DISK);
-    const disk = this.virtual_disk;
-    if (!disk || !disk.data) {
-      dbg_log("AHCI Port " + this.port_num + ": No RAM disk for WRITE DMA", LOG_DISK);
-      this.complete_command_with_error(slot, 4);
-      return;
-    }
-    const disk_offset = lba * this.sector_size;
-    const transfer_size = count * this.sector_size;
-    const cpu = this.controller.cpu;
-    const prdt_entries = this.get_prdt_entries(cmd_header);
-    let transferred = 0;
-    let disk_pos = disk_offset;
-    for (const entry of prdt_entries) {
-      const entry_limit = entry.dbc;
-      const remaining = transfer_size - transferred;
-      const size = Math.min(entry_limit, remaining);
-      if (size <= 0) break;
-      const memory_addr = entry.dba.low;
-      const dest_end = Math.min(disk_pos + size, disk.data.length);
-      const copy_len = dest_end - disk_pos;
-      if (copy_len > 0) {
-        const guest_data = cpu.dma_read(memory_addr, copy_len);
-        disk.data.set(guest_data, disk_pos);
-      }
-      transferred += size;
-      disk_pos += size;
-      if (transferred >= transfer_size) break;
-    }
-    cmd_header.prdbc = transferred;
-    this.complete_command_success(slot, lba, count);
-  }
-  /**
-   * Process a command from the command list (async fallback for network-backed storage).
-   * Not used for RAM-backed disks — use process_command_sync() instead.
-   * @param {number} slot - Command slot number
-   */
-  async process_command(slot) {
-    dbg_log("AHCI Port " + this.port_num + ": Processing command slot " + slot, LOG_DISK);
-    try {
-      const cmd_header = this.get_command_header(slot);
-      if (!cmd_header) {
-        dbg_log("AHCI Port " + this.port_num + ": Invalid command header for slot " + slot, LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        return;
-      }
-      const cmd_table = this.get_command_table(cmd_header);
-      if (!cmd_table) {
-        dbg_log("AHCI Port " + this.port_num + ": Invalid command table for slot " + slot, LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        return;
-      }
-      const cmd_fis = new RegisterFIS_H2D(cmd_table, 0);
-      if (!cmd_fis.is_command) {
-        dbg_log("AHCI Port " + this.port_num + ": Not a command FIS in slot " + slot, LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        return;
-      }
-      await this.execute_ata_command(slot, cmd_fis, cmd_header);
-    } catch (error) {
-      dbg_log("AHCI Port " + this.port_num + ": Error processing command slot " + slot + ": " + error.message, LOG_DISK);
-      this.complete_command_with_error(slot, 4);
-    }
-  }
-  /**
-   * Get command header from command list
-   */
-  get_command_header(slot) {
-    if (this.smp_memory_manager) {
-      const cmd_list_entry = this.smp_memory_manager.get_command_list_entry(this.port_num, slot);
-      return new AHCICommandHeader(slot, cmd_list_entry, 0);
-    }
-    const clb = this.port.clb;
-    if (clb === 0) {
-      return null;
-    }
-    const entry_addr = clb + slot * 32;
-    const cmd_list_buffer = this.controller.cpu.dma_read(entry_addr, 32);
-    return new AHCICommandHeader(slot, cmd_list_buffer, 0);
-  }
-  /**
-   * Get command table from command header
-   */
-  get_command_table(cmd_header) {
-    const ctba = cmd_header.ctba;
-    if (ctba.low === 0 && ctba.high === 0) {
-      return null;
-    }
-    if (this.smp_memory_manager) {
-      const table_index = (ctba.low - 50597888) / 2048;
-      if (table_index >= 0 && table_index < 30) {
-        return this.smp_memory_manager.get_command_table(table_index);
-      }
-    }
-    const prdtl = cmd_header.prdtl;
-    const tbl_size = 128 + prdtl * 16;
-    return this.controller.cpu.dma_read(ctba.low, tbl_size);
-  }
-  /**
-   * Execute ATA command
-   */
-  async execute_ata_command(slot, cmd_fis, cmd_header) {
-    const command = cmd_fis.command;
-    dbg_log("AHCI Port " + this.port_num + ": Executing ATA command " + h(command) + " in slot " + slot, LOG_DISK);
-    switch (command) {
-      case ATA_CMD_IDENTIFY:
-        await this.cmd_identify(slot, cmd_header);
-      case ATA_CMD_IDENTIFY_PACKET:
-        break;
-      case ATA_CMD_READ_DMA2:
-      case ATA_CMD_READ_DMA_EXT2:
-      case ATA_CMD_READ_SECTORS2:
-      case ATA_CMD_READ_SECTORS_EXT2:
-        await this.cmd_read_dma(slot, cmd_fis, cmd_header);
-        break;
-      case ATA_CMD_WRITE_DMA2:
-      case ATA_CMD_WRITE_DMA_EXT2:
-      case ATA_CMD_WRITE_SECTORS2:
-      case ATA_CMD_WRITE_SECTORS_EXT2:
-        await this.cmd_write_dma(slot, cmd_fis, cmd_header);
-        break;
-      case ATA_CMD_READ_FPDMA:
-        await this.cmd_read_fpdma(slot, cmd_fis, cmd_header);
-        break;
-      case ATA_CMD_WRITE_FPDMA:
-        await this.cmd_write_fpdma(slot, cmd_fis, cmd_header);
-        break;
-      case ATA_CMD_FLUSH_CACHE2:
-      case ATA_CMD_FLUSH_CACHE_EXT2:
-        await this.cmd_flush_cache(slot);
-        break;
-      default:
-        dbg_log("AHCI Port " + this.port_num + ": Unsupported ATA command " + h(command), LOG_DISK);
-        this.complete_command_with_error(slot, 4);
-        break;
-    }
-  }
-  /**
-   * IDENTIFY DEVICE command
-   */
-  async cmd_identify(slot, cmd_header) {
-    dbg_log("AHCI Port " + this.port_num + ": IDENTIFY DEVICE command", LOG_DISK);
-    const identify_data = new Uint16Array(256);
-    identify_data[0] = 64;
-    identify_data[1] = 16383;
-    identify_data[3] = 16;
-    identify_data[6] = 63;
-    identify_data[10] = 8224;
-    identify_data[11] = 8246;
-    identify_data[12] = 13856;
-    identify_data[13] = 16712;
-    identify_data[14] = 18755;
-    identify_data[15] = 18720;
-    identify_data[16] = 18756;
-    identify_data[17] = 21323;
-    identify_data[18] = 8224;
-    identify_data[19] = 8224;
-    identify_data[27] = 30774;
-    identify_data[28] = 13856;
-    identify_data[29] = 16712;
-    identify_data[30] = 18755;
-    identify_data[31] = 18720;
-    identify_data[32] = 17513;
-    identify_data[33] = 29547;
-    identify_data[47] = 32769;
-    identify_data[49] = 512;
-    identify_data[53] = 6;
-    identify_data[60] = this.disk_size / 512 & 65535;
-    identify_data[61] = this.disk_size / 512 >> 16 & 65535;
-    identify_data[80] = 126;
-    identify_data[83] = 16384;
-    identify_data[86] = 16384;
-    identify_data[100] = this.disk_size / 512 & 65535;
-    identify_data[101] = this.disk_size / 512 >> 16 & 65535;
-    identify_data[102] = 0;
-    identify_data[103] = 0;
-    identify_data[76] = 2;
-    identify_data[77] = 0;
-    const identify_bytes = new Uint8Array(identify_data.buffer);
-    const prdt_entries = this.get_prdt_entries(cmd_header);
-    if (prdt_entries.length > 0) {
-      const entry = prdt_entries[0];
-      const dest_addr = entry.dba.low;
-      const xfer_size = Math.min(512, entry.dbc);
-      this.controller.cpu.dma_write(dest_addr, identify_bytes, xfer_size);
-      cmd_header.prdbc = xfer_size;
-    }
-    this.complete_command_success(slot);
-  }
-  /**
-   * READ DMA command
-   */
-  async cmd_read_dma(slot, cmd_fis, cmd_header) {
-    const is_ext = cmd_fis.command === ATA_CMD_READ_DMA_EXT2 || cmd_fis.command === ATA_CMD_READ_FPDMA || cmd_fis.command === ATA_CMD_READ_SECTORS_EXT2;
-    const lba = is_ext ? cmd_fis.lba48 : cmd_fis.lba28;
-    const count = cmd_fis.count === 0 ? is_ext ? 65536 : 256 : cmd_fis.count;
-    const disk_offset = lba * this.sector_size;
-    const transfer_size = count * this.sector_size;
-    dbg_log("AHCI Port " + this.port_num + ": READ DMA LBA=" + lba + " count=" + count, LOG_DISK);
-    try {
-      const prdt_entries = this.get_prdt_entries(cmd_header);
-      let total_transferred = 0;
-      let current_disk_offset = disk_offset;
-      for (const entry of prdt_entries) {
-        const memory_addr = entry.dba.low;
-        const size = Math.min(entry.dbc, transfer_size - total_transferred);
-        if (size === 0) break;
-        if (this.dma_manager) {
-          this.dma_manager.set_current_port(this.port_num);
-          const result = await this.dma_manager.dma_read(memory_addr, current_disk_offset, size);
-          if (!result.success) {
-            throw new Error("DMA read failed: " + result.error);
-          }
-        } else {
-          await this.simulate_disk_operation(size);
-        }
-        total_transferred += size;
-        current_disk_offset += size;
-        if (total_transferred >= transfer_size) break;
-      }
-      this.complete_command_success(slot, lba, count);
-    } catch (error) {
-      dbg_log("AHCI Port " + this.port_num + ": READ DMA failed: " + error.message, LOG_DISK);
-      this.complete_command_with_error(slot, 4);
-    }
-  }
-  /**
-   * WRITE DMA command
-   */
-  async cmd_write_dma(slot, cmd_fis, cmd_header) {
-    const is_ext = cmd_fis.command === ATA_CMD_WRITE_DMA_EXT2 || cmd_fis.command === ATA_CMD_WRITE_FPDMA || cmd_fis.command === ATA_CMD_WRITE_SECTORS_EXT2;
-    const lba = is_ext ? cmd_fis.lba48 : cmd_fis.lba28;
-    const count = cmd_fis.count === 0 ? is_ext ? 65536 : 256 : cmd_fis.count;
-    const disk_offset = lba * this.sector_size;
-    const transfer_size = count * this.sector_size;
-    dbg_log("AHCI Port " + this.port_num + ": WRITE DMA LBA=" + lba + " count=" + count, LOG_DISK);
-    try {
-      const prdt_entries = this.get_prdt_entries(cmd_header);
-      let total_transferred = 0;
-      let current_disk_offset = disk_offset;
-      for (const entry of prdt_entries) {
-        const memory_addr = entry.dba.low;
-        const size = Math.min(entry.dbc, transfer_size - total_transferred);
-        if (size === 0) break;
-        if (this.dma_manager) {
-          this.dma_manager.set_current_port(this.port_num);
-          const result = await this.dma_manager.dma_write(memory_addr, current_disk_offset, size);
-          if (!result.success) {
-            throw new Error("DMA write failed: " + result.error);
-          }
-        } else {
-          await this.simulate_disk_operation(size);
-        }
-        total_transferred += size;
-        current_disk_offset += size;
-        if (total_transferred >= transfer_size) break;
-      }
-      this.complete_command_success(slot, lba, count);
-    } catch (error) {
-      dbg_log("AHCI Port " + this.port_num + ": WRITE DMA failed: " + error.message, LOG_DISK);
-      this.complete_command_with_error(slot, 4);
-    }
-  }
-  /**
-   * READ FPDMA QUEUED (NCQ) command
-   */
-  async cmd_read_fpdma(slot, cmd_fis, cmd_header) {
-    const lba = cmd_fis.lba48;
-    const count = cmd_fis.count;
-    dbg_log("AHCI Port " + this.port_num + ": READ FPDMA (NCQ) LBA=" + lba + " count=" + count + " slot=" + slot, LOG_DISK);
-    this.port.sact |= 1 << slot;
-    await this.simulate_disk_operation(count * 512);
-    this.complete_ncq_command(slot, lba, count);
-  }
-  /**
-   * WRITE FPDMA QUEUED (NCQ) command
-   */
-  async cmd_write_fpdma(slot, cmd_fis, cmd_header) {
-    const lba = cmd_fis.lba48;
-    const count = cmd_fis.count;
-    dbg_log("AHCI Port " + this.port_num + ": WRITE FPDMA (NCQ) LBA=" + lba + " count=" + count + " slot=" + slot, LOG_DISK);
-    this.port.sact |= 1 << slot;
-    await this.simulate_disk_operation(count * 512);
-    this.complete_ncq_command(slot, lba, count);
-  }
-  /**
-   * FLUSH CACHE command
-   */
-  async cmd_flush_cache(slot) {
-    dbg_log("AHCI Port " + this.port_num + ": FLUSH CACHE command", LOG_DISK);
-    await this.simulate_disk_operation(0);
-    this.complete_command_success(slot);
-  }
-  /**
-   * Simulate disk operation delay
-   */
-  async simulate_disk_operation(bytes) {
-    const latency = this.virtual_disk ? 0.5 + bytes / (1024 * 1024) * 0.1 : 2 + bytes / (1024 * 1024) * 0.1;
-    return new Promise((resolve) => setTimeout(resolve, latency));
-  }
-  /**
-   * Complete command successfully.
-   * Clears the CI bit so the guest's busy-poll loop (ahci.c:681) exits.
-   */
-  complete_command_success(slot, lba = 0, count = 0) {
-    this.create_d2h_fis(lba, count);
-    this.port.tfd = 80;
-    this.port.ci &= ~(1 << slot);
-    this.port.running_commands[slot] = null;
-    this.port.is |= 1 << 0;
-    this.port.update_port_interrupt();
-    dbg_log("AHCI Port " + this.port_num + ": Command slot " + slot + " completed successfully", LOG_DISK);
-  }
-  /**
-   * Complete NCQ command successfully
-   */
-  complete_ncq_command(slot, lba, count) {
-    this.port.sact &= ~(1 << slot);
-    this.port.ci &= ~(1 << slot);
-    this.create_sdb_fis(slot);
-    this.port.is |= 1 << 3;
-    this.port.update_port_interrupt();
-    dbg_log("AHCI Port " + this.port_num + ": NCQ command slot " + slot + " completed", LOG_DISK);
-  }
-  /**
-   * Complete command with error.
-   * Clears the CI bit so the guest's busy-poll loop (ahci.c:681) exits.
-   */
-  complete_command_with_error(slot, error_code) {
-    this.create_error_fis(error_code);
-    this.port.tfd = error_code << 8 | (ATA_STATUS_DRDY | ATA_STATUS_ERR);
-    this.port.ci &= ~(1 << slot);
-    this.port.sact &= ~(1 << slot);
-    this.port.running_commands[slot] = null;
-    this.port.is |= 1 << 30;
-    this.port.update_port_interrupt();
-    dbg_log("AHCI Port " + this.port_num + ": Command slot " + slot + " completed with error " + h(error_code), LOG_DISK);
-  }
-  /**
-   * Create D2H Register FIS in receive area (offset 0x40 in FIS receive structure)
-   * AHCI spec: Received FIS structure, D2H Register FIS at byte offset 0x40 (20 bytes)
-   */
-  create_d2h_fis(lba = 0, count = 0) {
-    const fb = this.port.fb;
-    if (!fb) return;
-    const fis_addr = fb + 64;
-    const fis_buf = new Uint8Array(20);
-    const fis = new RegisterFIS_D2H(fis_buf, 0);
-    fis.set_success(lba, count);
-    this.controller.cpu.dma_write(fis_addr, fis_buf);
-    dbg_log("AHCI Port " + this.port_num + ": Wrote D2H Register FIS to " + h(fis_addr), LOG_DISK);
-  }
-  /**
-   * Create Set Device Bits FIS for NCQ completion (offset 0x58 in FIS receive structure)
-   * AHCI spec: Received FIS structure, Set Device Bits FIS at byte offset 0x58 (8 bytes)
-   */
-  create_sdb_fis(slot) {
-    const fb = this.port.fb;
-    if (!fb) return;
-    const fis_addr = fb + 88;
-    const buf = new Uint8Array(8);
-    buf[0] = FIS_TYPE_DEV_BITS;
-    buf[1] = 64;
-    buf[2] = ATA_STATUS_DRDY | ATA_STATUS_DSC;
-    buf[3] = 0;
-    const sact_clear = ~(1 << slot) >>> 0;
-    buf[4] = sact_clear & 255;
-    buf[5] = sact_clear >> 8 & 255;
-    buf[6] = sact_clear >> 16 & 255;
-    buf[7] = sact_clear >> 24 & 255;
-    this.controller.cpu.dma_write(fis_addr, buf);
-    dbg_log("AHCI Port " + this.port_num + ": Wrote Set Device Bits FIS for slot " + slot + " to " + h(fis_addr), LOG_DISK);
-  }
-  /**
-   * Get Physical Region Descriptor Table entries from command header
-   * @param {AHCICommandHeader} cmd_header - Command header
-   * @returns {Array<PRDTEntry>} Array of PRDT entries
-   */
-  get_prdt_entries(cmd_header) {
-    const prdtl = cmd_header.prdtl;
-    if (prdtl === 0) {
-      return [];
-    }
-    const cmd_table = this.get_command_table(cmd_header);
-    if (!cmd_table) {
-      return [];
-    }
-    const entries = [];
-    const prdt_start = 128;
-    for (let i = 0; i < prdtl && i < 65535; i++) {
-      const entry_offset = prdt_start + i * 16;
-      if (entry_offset + 16 > cmd_table.length) {
-        break;
-      }
-      entries.push(new PRDTEntry(cmd_table, entry_offset));
-    }
-    return entries;
-  }
-  /**
-   * Create error D2H Register FIS (offset 0x40 in FIS receive structure)
-   */
-  create_error_fis(error_code) {
-    const fb = this.port.fb;
-    if (!fb) return;
-    const fis_addr = fb + 64;
-    const fis_buf = new Uint8Array(20);
-    const fis = new RegisterFIS_D2H(fis_buf, 0);
-    fis.set_error(error_code);
-    this.controller.cpu.dma_write(fis_addr, fis_buf);
-    dbg_log("AHCI Port " + this.port_num + ": Wrote error D2H FIS (err=" + h(error_code) + ") to " + h(fis_addr), LOG_DISK);
-  }
-  /**
-   * Get state for save/restore
-   */
-  get_state() {
-    return {
-      port_num: this.port_num,
-      disk_size: this.disk_size,
-      sector_size: this.sector_size
-    };
-  }
-  /**
-   * Set state for save/restore
-   */
-  set_state(state) {
-    this.port_num = state.port_num;
-    this.disk_size = state.disk_size || 1024 * 1024 * 1024;
-    this.sector_size = state.sector_size || 512;
-  }
-};
-
-// src/ahci_smp_integration.js
-var CPU_BUFFER_SIZE = 480 * 1024;
-var SHARED_BUFFER_SIZE = 960 * 1024;
-var SLOTS_PER_CPU = 4;
-var MAX_CPUS = 8;
-var AHCISMPMemoryManager = class {
-  constructor(cpu, shared_buffer = null) {
-    this.cpu = cpu;
-    this.cpu_id = cpu.cpu_id || 0;
-    this.shared_buffer = shared_buffer;
-    this.smp_enabled = !!shared_buffer;
-    this.command_lists = null;
-    this.command_tables = null;
-    this.data_buffers = null;
-    this.fis_buffers = null;
-    this.slot_allocation = new Array(32).fill(-1);
-    this.slot_locks = new Array(32).fill(false);
-    this.init_memory_regions();
-    dbg_log("AHCI SMP Memory Manager initialized for CPU " + this.cpu_id + (this.smp_enabled ? " with SMP" : " without SMP"), LOG_DISK);
-  }
-  /**
-   * Initialize memory regions
-   */
-  init_memory_regions() {
-    if (this.smp_enabled && this.shared_buffer) {
-      this.init_shared_memory_regions();
-    } else {
-      this.init_local_memory_regions();
-    }
-  }
-  /**
-   * Initialize SharedArrayBuffer regions for SMP
-   */
-  init_shared_memory_regions() {
-    const buffer = this.shared_buffer;
-    this.command_lists = new Uint8Array(buffer, 0, 4096);
-    this.command_tables = new Uint8Array(buffer, 4096, 61440);
-    this.data_buffers = new Uint8Array(buffer, 65536, 3932160);
-    this.fis_buffers = new Uint8Array(buffer, 3997696, 4096);
-    this.slot_status = new Int32Array(buffer, 4063232, 32);
-    dbg_log("AHCI SMP: Initialized SharedArrayBuffer regions", LOG_DISK);
-  }
-  /**
-   * Initialize local memory regions for single-CPU
-   */
-  init_local_memory_regions() {
-    this.command_lists = new Uint8Array(4096);
-    this.command_tables = new Uint8Array(61440);
-    this.data_buffers = new Uint8Array(3932160);
-    this.fis_buffers = new Uint8Array(4096);
-    this.slot_status = new Int32Array(32);
-    dbg_log("AHCI SMP: Initialized local memory regions", LOG_DISK);
-  }
-  /**
-   * Allocate a command slot for the current CPU
-   * @returns {number} Slot number or -1 if no free slots
-   */
-  allocate_command_slot() {
-    const cpu_start = this.cpu_id * SLOTS_PER_CPU;
-    const cpu_end = cpu_start + SLOTS_PER_CPU;
-    for (let slot = cpu_start; slot < cpu_end && slot < 32; slot++) {
-      if (this.try_allocate_slot(slot)) {
-        return slot;
-      }
-    }
-    for (let slot = 0; slot < 32; slot++) {
-      if (this.try_allocate_slot(slot)) {
-        return slot;
-      }
-    }
-    dbg_log("AHCI SMP: No free command slots for CPU " + this.cpu_id, LOG_DISK);
-    return -1;
-  }
-  /**
-   * Try to atomically allocate a specific slot
-   * @param {number} slot - Slot number to allocate
-   * @returns {boolean} True if successful
-   */
-  try_allocate_slot(slot) {
-    if (this.smp_enabled) {
-      const old_value = Atomics.compareExchange(this.slot_status, slot, 0, this.cpu_id + 1);
-      return old_value === 0;
-    } else {
-      if (this.slot_status[slot] === 0) {
-        this.slot_status[slot] = this.cpu_id + 1;
-        return true;
-      }
-      return false;
-    }
-  }
-  /**
-   * Release a command slot
-   * @param {number} slot - Slot number to release
-   */
-  release_command_slot(slot) {
-    if (this.smp_enabled) {
-      Atomics.store(this.slot_status, slot, 0);
-    } else {
-      this.slot_status[slot] = 0;
-    }
-    dbg_log("AHCI SMP: Released command slot " + slot + " for CPU " + this.cpu_id, LOG_DISK);
-  }
-  /**
-   * Get command list entry for a slot
-   * @param {number} port - Port number
-   * @param {number} slot - Slot number
-   * @returns {Uint8Array} Command list entry (32 bytes)
-   */
-  get_command_list_entry(port, slot) {
-    const offset = port * 32 * 32 + slot * 32;
-    return new Uint8Array(
-      this.command_lists.buffer,
-      this.command_lists.byteOffset + offset,
-      32
-    );
-  }
-  /**
-   * Get command table for a slot
-   * @param {number} table_index - Command table index
-   * @returns {Uint8Array} Command table (2KB)
-   */
-  get_command_table(table_index) {
-    const offset = table_index * 2048;
-    return new Uint8Array(
-      this.command_tables.buffer,
-      this.command_tables.byteOffset + offset,
-      2048
-    );
-  }
-  /**
-   * Get DMA buffer for CPU
-   * @param {number} cpu_id - CPU ID (defaults to current CPU)
-   * @param {number} buffer_offset - Offset within CPU's buffer space
-   * @param {number} size - Buffer size needed
-   * @returns {Uint8Array} DMA buffer
-   */
-  get_dma_buffer(cpu_id = this.cpu_id, buffer_offset = 0, size = CPU_BUFFER_SIZE) {
-    let start_offset;
-    if (cpu_id < MAX_CPUS) {
-      start_offset = cpu_id * CPU_BUFFER_SIZE + buffer_offset;
-    } else {
-      start_offset = MAX_CPUS * CPU_BUFFER_SIZE + buffer_offset;
-    }
-    dbg_assert(
-      start_offset + size <= this.data_buffers.length,
-      "DMA buffer request exceeds available space"
-    );
-    return new Uint8Array(
-      this.data_buffers.buffer,
-      this.data_buffers.byteOffset + start_offset,
-      size
-    );
-  }
-  /**
-   * Get FIS buffer for a port
-   * @param {number} port - Port number
-   * @returns {Uint8Array} FIS buffer (256 bytes)
-   */
-  get_fis_buffer(port) {
-    const offset = port * 256;
-    return new Uint8Array(
-      this.fis_buffers.buffer,
-      this.fis_buffers.byteOffset + offset,
-      256
-    );
-  }
-  /**
-   * Invalidate cache lines for DMA coherency
-   * @param {number} address - Memory address
-   * @param {number} size - Size in bytes
-   */
-  invalidate_cache_lines(address, size) {
-    if (!this.smp_enabled) {
-      return;
-    }
-    dbg_log("AHCI SMP: Invalidating cache lines at " + h(address) + " size " + size, LOG_DISK);
-    this.broadcast_cache_invalidation(address, size);
-  }
-  /**
-   * Broadcast cache invalidation IPI to all CPUs
-   * @param {number} address - Memory address  
-   * @param {number} size - Size in bytes
-   */
-  broadcast_cache_invalidation(address, size) {
-    dbg_log("AHCI SMP: Broadcasting cache invalidation IPI for address " + h(address), LOG_DISK);
-  }
-  /**
-   * Wait for all pending DMA operations to complete
-   */
-  async wait_for_dma_completion() {
-    return new Promise((resolve) => setTimeout(resolve, 0.1));
-  }
-  /**
-   * Get memory statistics for debugging
-   */
-  get_memory_stats() {
-    let allocated_slots = 0;
-    let cpu_slot_usage = new Array(MAX_CPUS).fill(0);
-    for (let slot = 0; slot < 32; slot++) {
-      const owner = this.slot_status[slot];
-      if (owner > 0) {
-        allocated_slots++;
-        const cpu_id = owner - 1;
-        if (cpu_id < MAX_CPUS) {
-          cpu_slot_usage[cpu_id]++;
-        }
-      }
-    }
-    return {
-      total_slots: 32,
-      allocated_slots,
-      free_slots: 32 - allocated_slots,
-      cpu_slot_usage,
-      current_cpu: this.cpu_id,
-      smp_enabled: this.smp_enabled,
-      buffer_sizes: {
-        command_lists: this.command_lists.length,
-        command_tables: this.command_tables.length,
-        data_buffers: this.data_buffers.length,
-        fis_buffers: this.fis_buffers.length
-      }
-    };
-  }
-};
-var AHCIDMAManager = class {
-  constructor(memory_manager, cpu) {
-    this.memory_manager = memory_manager;
-    this.cpu = cpu;
-    this.cpu_id = cpu.cpu_id || 0;
-    this.pending_operations = /* @__PURE__ */ new Map();
-    this.operation_id_counter = 0;
-    this.current_port = 0;
-    dbg_log("AHCI DMA Manager initialized for CPU " + this.cpu_id, LOG_DISK);
-  }
-  /**
-   * Perform DMA read operation
-   * @param {number} memory_addr - Target memory address
-   * @param {number} disk_offset - Disk offset in bytes
-   * @param {number} size - Transfer size in bytes
-   * @returns {Promise} Completion promise
-   */
-  async dma_read(memory_addr, disk_offset, size) {
-    const op_id = ++this.operation_id_counter;
-    dbg_log("AHCI DMA: Starting read operation " + op_id + " addr=" + h(memory_addr) + " disk_offset=" + disk_offset + " size=" + size, LOG_DISK);
-    try {
-      this.memory_manager.invalidate_cache_lines(memory_addr, size);
-      const buffer = this.get_dma_buffer_for_address(memory_addr, size);
-      await this.simulate_disk_read(buffer, disk_offset, size);
-      await this.copy_to_memory(buffer, memory_addr, size);
-      dbg_log("AHCI DMA: Completed read operation " + op_id, LOG_DISK);
-      return { success: true, bytes_transferred: size };
-    } catch (error) {
-      dbg_log("AHCI DMA: Failed read operation " + op_id + ": " + error.message, LOG_DISK);
-      return { success: false, error: error.message };
-    } finally {
-      this.pending_operations.delete(op_id);
-    }
-  }
-  /**
-   * Perform DMA write operation
-   * @param {number} memory_addr - Source memory address
-   * @param {number} disk_offset - Disk offset in bytes
-   * @param {number} size - Transfer size in bytes
-   * @returns {Promise} Completion promise
-   */
-  async dma_write(memory_addr, disk_offset, size) {
-    const op_id = ++this.operation_id_counter;
-    dbg_log("AHCI DMA: Starting write operation " + op_id + " addr=" + h(memory_addr) + " disk_offset=" + disk_offset + " size=" + size, LOG_DISK);
-    try {
-      const buffer = this.get_dma_buffer_for_address(memory_addr, size);
-      await this.copy_from_memory(memory_addr, buffer, size);
-      await this.simulate_disk_write(buffer, disk_offset, size);
-      dbg_log("AHCI DMA: Completed write operation " + op_id, LOG_DISK);
-      return { success: true, bytes_transferred: size };
-    } catch (error) {
-      dbg_log("AHCI DMA: Failed write operation " + op_id + ": " + error.message, LOG_DISK);
-      return { success: false, error: error.message };
-    } finally {
-      this.pending_operations.delete(op_id);
-    }
-  }
-  /**
-   * Get appropriate DMA buffer for memory address
-   * @param {number} memory_addr - Memory address
-   * @param {number} size - Required size
-   * @returns {Uint8Array} DMA buffer
-   */
-  get_dma_buffer_for_address(memory_addr, size) {
-    if (size > CPU_BUFFER_SIZE / 2) {
-      return this.memory_manager.get_dma_buffer(MAX_CPUS, 0, size);
-    }
-    return this.memory_manager.get_dma_buffer(this.cpu_id, 0, size);
-  }
-  /**
-   * Copy data from memory to DMA buffer
-   * @param {number} memory_addr - Source memory address
-   * @param {Uint8Array} buffer - Target DMA buffer
-   * @param {number} size - Transfer size
-   */
-  async copy_from_memory(memory_addr, buffer, size) {
-    dbg_log("AHCI DMA: Copying " + size + " bytes from mem " + h(memory_addr) + " to DMA buffer", LOG_DISK);
-    const data = this.cpu.dma_read(memory_addr, size);
-    buffer.set(data.subarray(0, size));
-  }
-  /**
-   * Copy data from DMA buffer to memory
-   * @param {Uint8Array} buffer - Source DMA buffer  
-   * @param {number} memory_addr - Target memory address
-   * @param {number} size - Transfer size
-   */
-  async copy_to_memory(buffer, memory_addr, size) {
-    dbg_log("AHCI DMA: Copying " + size + " bytes from DMA buffer to mem " + h(memory_addr), LOG_DISK);
-    this.cpu.dma_write(memory_addr, buffer, size);
-  }
-  /**
-   * Simulate disk read operation
-   * @param {Uint8Array} buffer - Target buffer
-   * @param {number} offset - Disk offset
-   * @param {number} size - Read size
-   */
-  async simulate_disk_read(buffer, disk_offset, size) {
-    const virtual_disk = this.get_virtual_disk_for_operation();
-    if (virtual_disk) {
-      try {
-        const lba = Math.floor(disk_offset / 512);
-        const count = Math.ceil(size / 512);
-        const disk_data = await virtual_disk.read_sectors(lba, count);
-        const copy_size = Math.min(size, disk_data.length);
-        buffer.set(disk_data.subarray(0, copy_size));
-        dbg_log("AHCI DMA: Read " + copy_size + " bytes from virtual disk at LBA " + lba, LOG_DISK);
-        return;
-      } catch (error) {
-        dbg_log("AHCI DMA: Virtual disk read failed, falling back to simulation: " + error.message, LOG_DISK);
-      }
-    }
-    const latency = 1 + size / (1024 * 1024) * 0.5;
-    await new Promise((resolve) => setTimeout(resolve, latency));
-    for (let i = 0; i < size; i++) {
-      buffer[i] = disk_offset + i & 255;
-    }
-  }
-  /**
-   * Simulate disk write operation
-   * @param {Uint8Array} buffer - Source buffer
-   * @param {number} offset - Disk offset  
-   * @param {number} size - Write size
-   */
-  async simulate_disk_write(buffer, disk_offset, size) {
-    const virtual_disk = this.get_virtual_disk_for_operation();
-    if (virtual_disk) {
-      try {
-        const lba = Math.floor(disk_offset / 512);
-        const sector_data = new Uint8Array(Math.ceil(size / 512) * 512);
-        sector_data.set(buffer.subarray(0, size));
-        const sectors_written = await virtual_disk.write_sectors(lba, sector_data);
-        dbg_log("AHCI DMA: Wrote " + sectors_written * 512 + " bytes to virtual disk at LBA " + lba, LOG_DISK);
-        return;
-      } catch (error) {
-        dbg_log("AHCI DMA: Virtual disk write failed, falling back to simulation: " + error.message, LOG_DISK);
-      }
-    }
-    const latency = 2 + size / (1024 * 1024) * 1;
-    await new Promise((resolve) => setTimeout(resolve, latency));
-    dbg_log("AHCI DMA: Simulated write of " + size + " bytes to disk offset " + disk_offset, LOG_DISK);
-  }
-  /**
-   * Cancel all pending DMA operations
-   */
-  cancel_all_operations() {
-    const count = this.pending_operations.size;
-    this.pending_operations.clear();
-    if (count > 0) {
-      dbg_log("AHCI DMA: Cancelled " + count + " pending operations", LOG_DISK);
-    }
-  }
-  /**
-   * Get virtual disk for current operation
-   * @returns {VirtualDisk|null} Virtual disk or null
-   */
-  get_virtual_disk_for_operation() {
-    if (this.cpu && this.cpu.devices && this.cpu.devices.ahci) {
-      const ahci = this.cpu.devices.ahci;
-      if (ahci.disk_manager) {
-        return ahci.disk_manager.get_disk(this.current_port);
-      }
-    }
-    return null;
-  }
-  /**
-   * Set current port for DMA operations
-   * @param {number} port - Port number
-   */
-  set_current_port(port) {
-    this.current_port = port;
-  }
-  /**
-   * Get DMA statistics
-   */
-  get_dma_stats() {
-    return {
-      pending_operations: this.pending_operations.size,
-      operation_id_counter: this.operation_id_counter,
-      cpu_id: this.cpu_id,
-      current_port: this.current_port
-    };
-  }
-};
-
-// src/ahci_msi.js
-var MSI_ENABLE = 1 << 0;
-var MSI_64BIT_ADDR_CAP = 1 << 7;
-var MSI_PER_VECTOR_MASK_CAP = 1 << 8;
-var MSIX_ENABLE = 1 << 15;
-var MSIX_FUNCTION_MASK = 1 << 14;
-var AHCI_IRQ_PORT_BASE = 48;
-var MSIXTableEntry = class {
-  constructor(buffer, offset) {
-    this.buffer = buffer;
-    this.offset = offset;
-  }
-  // Message Address (64-bit)
-  get message_addr() {
-    const low = this.buffer[this.offset + 0] | this.buffer[this.offset + 1] << 8 | this.buffer[this.offset + 2] << 16 | this.buffer[this.offset + 3] << 24;
-    const high = this.buffer[this.offset + 4] | this.buffer[this.offset + 5] << 8 | this.buffer[this.offset + 6] << 16 | this.buffer[this.offset + 7] << 24;
-    return { low, high };
-  }
-  set message_addr(value) {
-    this.buffer[this.offset + 0] = value.low & 255;
-    this.buffer[this.offset + 1] = value.low >> 8 & 255;
-    this.buffer[this.offset + 2] = value.low >> 16 & 255;
-    this.buffer[this.offset + 3] = value.low >> 24 & 255;
-    this.buffer[this.offset + 4] = value.high & 255;
-    this.buffer[this.offset + 5] = value.high >> 8 & 255;
-    this.buffer[this.offset + 6] = value.high >> 16 & 255;
-    this.buffer[this.offset + 7] = value.high >> 24 & 255;
-  }
-  // Message Data (32-bit)
-  get message_data() {
-    return this.buffer[this.offset + 8] | this.buffer[this.offset + 9] << 8 | this.buffer[this.offset + 10] << 16 | this.buffer[this.offset + 11] << 24;
-  }
-  set message_data(value) {
-    this.buffer[this.offset + 8] = value & 255;
-    this.buffer[this.offset + 9] = value >> 8 & 255;
-    this.buffer[this.offset + 10] = value >> 16 & 255;
-    this.buffer[this.offset + 11] = value >> 24 & 255;
-  }
-  // Vector Control (32-bit)
-  get vector_control() {
-    return this.buffer[this.offset + 12] | this.buffer[this.offset + 13] << 8 | this.buffer[this.offset + 14] << 16 | this.buffer[this.offset + 15] << 24;
-  }
-  set vector_control(value) {
-    this.buffer[this.offset + 12] = value & 255;
-    this.buffer[this.offset + 13] = value >> 8 & 255;
-    this.buffer[this.offset + 14] = value >> 16 & 255;
-    this.buffer[this.offset + 15] = value >> 24 & 255;
-  }
-  // Check if vector is masked
-  get is_masked() {
-    return !!(this.vector_control & 1);
-  }
-  set is_masked(value) {
-    if (value) {
-      this.vector_control |= 1;
-    } else {
-      this.vector_control &= ~1;
-    }
-  }
-};
-var AHCIMSIManager = class {
-  constructor(controller) {
-    this.controller = controller;
-    this.cpu = controller.cpu;
-    this.msi_enabled = false;
-    this.msi_addr = 0;
-    this.msi_data = 0;
-    this.msi_mask = 0;
-    this.msi_pending = 0;
-    this.msi_multiple_msg_enable = 0;
-    this.msix_enabled = false;
-    this.msix_function_mask = false;
-    this.msix_table = null;
-    this.msix_pba = null;
-    this.msix_table_size = 8;
-    this.init_msi_table();
-    dbg_log("AHCI MSI Manager initialized", LOG_DISK);
-  }
-  /**
-   * Initialize MSI-X table with default values
-   */
-  init_msi_table() {
-    this.msix_table = new Uint8Array(this.msix_table_size * 16);
-    this.msix_pba = new Uint32Array(Math.ceil(this.msix_table_size / 32));
-    for (let i = 0; i < this.msix_table_size; i++) {
-      const entry = new MSIXTableEntry(this.msix_table, i * 16);
-      entry.message_addr = { low: 4276092928, high: 0 };
-      entry.message_data = AHCI_IRQ_PORT_BASE + i;
-      entry.is_masked = true;
-    }
-    dbg_log("AHCI MSI: Initialized MSI-X table with " + this.msix_table_size + " entries", LOG_DISK);
-  }
-  /**
-   * Enable MSI interrupts
-   * @param {number} addr - MSI message address
-   * @param {number} data - MSI message data
-   */
-  enable_msi(addr, data) {
-    this.msi_enabled = true;
-    this.msi_addr = addr;
-    this.msi_data = data;
-    dbg_log("AHCI MSI: MSI enabled, addr=" + h(addr) + " data=" + h(data), LOG_DISK);
-  }
-  /**
-   * Disable MSI interrupts
-   */
-  disable_msi() {
-    this.msi_enabled = false;
-    dbg_log("AHCI MSI: MSI disabled", LOG_DISK);
-  }
-  /**
-   * Enable MSI-X interrupts
-   */
-  enable_msix() {
-    this.msix_enabled = true;
-    this.msix_function_mask = false;
-    this.unmask_msix_vector(0);
-    dbg_log("AHCI MSI: MSI-X enabled", LOG_DISK);
-  }
-  /**
-   * Disable MSI-X interrupts
-   */
-  disable_msix() {
-    this.msix_enabled = false;
-    dbg_log("AHCI MSI: MSI-X disabled", LOG_DISK);
-  }
-  /**
-   * Configure MSI-X vector for a specific port
-   * @param {number} port - Port number
-   * @param {number} cpu_id - Target CPU ID
-   * @param {number} vector - Interrupt vector
-   */
-  configure_port_vector(port, cpu_id, vector = null) {
-    if (port >= this.msix_table_size) {
-      dbg_log("AHCI MSI: Invalid port " + port + " for MSI-X configuration", LOG_DISK);
-      return;
-    }
-    const entry = new MSIXTableEntry(this.msix_table, port * 16);
-    const apic_addr = 4276092928 | cpu_id << 12;
-    entry.message_addr = { low: apic_addr, high: 0 };
-    const irq_vector = vector || AHCI_IRQ_PORT_BASE + port;
-    entry.message_data = irq_vector | 0 << 8;
-    entry.is_masked = false;
-    dbg_log("AHCI MSI: Configured port " + port + " vector " + h(irq_vector) + " for CPU " + cpu_id + " at APIC " + h(apic_addr), LOG_DISK);
-  }
-  /**
-   * Mask MSI-X vector
-   * @param {number} vector_index - Vector index in table
-   */
-  mask_msix_vector(vector_index) {
-    if (vector_index >= this.msix_table_size) return;
-    const entry = new MSIXTableEntry(this.msix_table, vector_index * 16);
-    entry.is_masked = true;
-    dbg_log("AHCI MSI: Masked vector " + vector_index, LOG_DISK);
-  }
-  /**
-   * Unmask MSI-X vector
-   * @param {number} vector_index - Vector index in table
-   */
-  unmask_msix_vector(vector_index) {
-    if (vector_index >= this.msix_table_size) return;
-    const entry = new MSIXTableEntry(this.msix_table, vector_index * 16);
-    entry.is_masked = false;
-    this.check_pending_msix_interrupt(vector_index);
-    dbg_log("AHCI MSI: Unmasked vector " + vector_index, LOG_DISK);
-  }
-  /**
-   * Deliver MSI interrupt for a specific port
-   * @param {number} port - Port number
-   * @param {number} interrupt_type - Type of interrupt
-   */
-  deliver_port_interrupt(port, interrupt_type = 0) {
-    if (this.msix_enabled && !this.msix_function_mask) {
-      this.deliver_msix_interrupt(port, interrupt_type);
-    } else if (this.msi_enabled) {
-      this.deliver_msi_interrupt();
-    } else {
-      this.deliver_legacy_interrupt();
-    }
-  }
-  /**
-   * Deliver MSI-X interrupt
-   * @param {number} vector_index - Vector index
-   * @param {number} interrupt_type - Interrupt type
-   */
-  deliver_msix_interrupt(vector_index, interrupt_type) {
-    if (vector_index >= this.msix_table_size) {
-      dbg_log("AHCI MSI: Invalid vector index " + vector_index, LOG_DISK);
-      return;
-    }
-    const entry = new MSIXTableEntry(this.msix_table, vector_index * 16);
-    if (entry.is_masked) {
-      const bit_index = vector_index % 32;
-      const dword_index = Math.floor(vector_index / 32);
-      this.msix_pba[dword_index] |= 1 << bit_index;
-      dbg_log("AHCI MSI: Vector " + vector_index + " masked, setting pending bit", LOG_DISK);
-      return;
-    }
-    const addr = entry.message_addr;
-    const data = entry.message_data;
-    const target_cpu = addr.low >> 12 & 255;
-    const vector = data & 255;
-    this.deliver_apic_interrupt(target_cpu, vector);
-    dbg_log("AHCI MSI: Delivered MSI-X interrupt vector " + h(vector) + " to CPU " + target_cpu, LOG_DISK);
-  }
-  /**
-   * Deliver MSI interrupt
-   */
-  deliver_msi_interrupt() {
-    if (!this.msi_enabled) return;
-    const target_cpu = this.msi_addr >> 12 & 255;
-    const vector = this.msi_data & 255;
-    this.deliver_apic_interrupt(target_cpu, vector);
-    dbg_log("AHCI MSI: Delivered MSI interrupt vector " + h(vector) + " to CPU " + target_cpu, LOG_DISK);
-  }
-  /**
-   * Deliver legacy PCI interrupt
-   */
-  deliver_legacy_interrupt() {
-    if (this.cpu.devices && this.cpu.devices.pci) {
-      this.cpu.devices.pci.raise_irq(this.controller.pci_id);
-    }
-    dbg_log("AHCI MSI: Delivered legacy PCI interrupt", LOG_DISK);
-  }
-  /**
-   * Deliver interrupt via APIC system
-   * @param {number} target_cpu - Target CPU ID
-   * @param {number} vector - Interrupt vector
-   */
-  deliver_apic_interrupt(target_cpu, vector) {
-    dbg_log("AHCI MSI: Delivering vector " + h(vector) + " to CPU " + target_cpu + " via APIC", LOG_DISK);
-    this.deliver_legacy_interrupt();
-  }
-  /**
-   * Check for pending MSI-X interrupts after unmasking
-   * @param {number} vector_index - Vector index that was unmasked
-   */
-  check_pending_msix_interrupt(vector_index) {
-    const bit_index = vector_index % 32;
-    const dword_index = Math.floor(vector_index / 32);
-    if (this.msix_pba[dword_index] & 1 << bit_index) {
-      this.msix_pba[dword_index] &= ~(1 << bit_index);
-      this.deliver_msix_interrupt(vector_index, 0);
-    }
-  }
-  /**
-   * Configure CPU affinity for AHCI interrupts
-   * @param {Array<number>} cpu_map - Array mapping ports to CPUs
-   */
-  configure_cpu_affinity(cpu_map) {
-    if (!this.msix_enabled) {
-      dbg_log("AHCI MSI: Cannot configure CPU affinity without MSI-X", LOG_DISK);
-      return;
-    }
-    for (let port = 0; port < Math.min(cpu_map.length, this.msix_table_size); port++) {
-      const target_cpu = cpu_map[port];
-      if (target_cpu >= 0 && target_cpu < 8) {
-        this.configure_port_vector(port, target_cpu);
-      }
-    }
-    dbg_log("AHCI MSI: Configured CPU affinity: " + cpu_map.join(", "), LOG_DISK);
-  }
-  /**
-   * Get MSI configuration for PCI config space
-   */
-  get_msi_config() {
-    return {
-      msi_enabled: this.msi_enabled,
-      msi_addr: this.msi_addr,
-      msi_data: this.msi_data,
-      msi_mask: this.msi_mask,
-      msi_pending: this.msi_pending,
-      multiple_msg_enable: this.msi_multiple_msg_enable
-    };
-  }
-  /**
-   * Get MSI-X configuration for PCI config space
-   */
-  get_msix_config() {
-    return {
-      msix_enabled: this.msix_enabled,
-      function_mask: this.msix_function_mask,
-      table_size: this.msix_table_size
-    };
-  }
-  /**
-   * Get state for save/restore
-   */
-  get_state() {
-    return {
-      msi_enabled: this.msi_enabled,
-      msi_addr: this.msi_addr,
-      msi_data: this.msi_data,
-      msi_mask: this.msi_mask,
-      msi_pending: this.msi_pending,
-      msi_multiple_msg_enable: this.msi_multiple_msg_enable,
-      msix_enabled: this.msix_enabled,
-      msix_function_mask: this.msix_function_mask,
-      msix_table_size: this.msix_table_size,
-      msix_table: Array.from(this.msix_table),
-      msix_pba: Array.from(this.msix_pba)
-    };
-  }
-  /**
-   * Set state for save/restore
-   */
-  set_state(state) {
-    this.msi_enabled = state.msi_enabled || false;
-    this.msi_addr = state.msi_addr || 0;
-    this.msi_data = state.msi_data || 0;
-    this.msi_mask = state.msi_mask || 0;
-    this.msi_pending = state.msi_pending || 0;
-    this.msi_multiple_msg_enable = state.msi_multiple_msg_enable || 0;
-    this.msix_enabled = state.msix_enabled || false;
-    this.msix_function_mask = state.msix_function_mask || false;
-    this.msix_table_size = state.msix_table_size || 8;
-    if (state.msix_table) {
-      this.msix_table = new Uint8Array(state.msix_table);
-    }
-    if (state.msix_pba) {
-      this.msix_pba = new Uint32Array(state.msix_pba);
-    }
-  }
-};
-
-// src/ahci_virtual_disk.js
-var DISK_TYPE_RAM = "ram";
-var DISK_TYPE_DURABLE = "durable";
-var DISK_TYPE_BUFFER = "buffer";
-var SECTOR_SIZE2 = 512;
-var SECTORS_PER_TRACK = 63;
-var HEADS_PER_CYLINDER = 16;
-var DEFAULT_DISK_SIZE = 1024 * 1024 * 1024;
-var VirtualDisk = class {
-  constructor(size = DEFAULT_DISK_SIZE, sector_size = SECTOR_SIZE2) {
-    this.size = size;
-    this.sector_size = sector_size;
-    this.sectors = Math.floor(size / sector_size);
-    this.read_only = false;
-    this.disk_type = "unknown";
-    this.last_access_time = Date.now();
-    this.calculate_geometry();
-    dbg_log("Virtual Disk created: size=" + size + " sectors=" + this.sectors, LOG_DISK);
-  }
-  /**
-   * Calculate CHS (Cylinder/Head/Sector) geometry
-   */
-  calculate_geometry() {
-    const total_sectors = this.sectors;
-    this.heads = HEADS_PER_CYLINDER;
-    this.sectors_per_track = SECTORS_PER_TRACK;
-    this.cylinders = Math.floor(total_sectors / (this.heads * this.sectors_per_track));
-    if (this.cylinders > 65535) {
-      this.cylinders = 65535;
-    }
-    dbg_log("Virtual Disk geometry: C=" + this.cylinders + " H=" + this.heads + " S=" + this.sectors_per_track, LOG_DISK);
-  }
-  /**
-   * Read sectors from disk
-   * @param {number} lba - Logical Block Address
-   * @param {number} count - Number of sectors to read
-   * @returns {Promise<Uint8Array>} Read data
-   */
-  async read_sectors(lba, count) {
-    throw new Error("read_sectors must be implemented by subclass");
-  }
-  /**
-   * Write sectors to disk
-   * @param {number} lba - Logical Block Address
-   * @param {Uint8Array} data - Data to write
-   * @returns {Promise<number>} Number of sectors written
-   */
-  async write_sectors(lba, data) {
-    throw new Error("write_sectors must be implemented by subclass");
-  }
-  /**
-   * Flush any cached data to persistent storage
-   * @returns {Promise<void>}
-   */
-  async flush() {
-  }
-  /**
-   * Get disk information
-   */
-  get_info() {
-    return {
-      size: this.size,
-      sectors: this.sectors,
-      sector_size: this.sector_size,
-      cylinders: this.cylinders,
-      heads: this.heads,
-      sectors_per_track: this.sectors_per_track,
-      read_only: this.read_only,
-      disk_type: this.disk_type,
-      last_access: this.last_access_time
-    };
-  }
-  /**
-   * Validate LBA range
-   * @param {number} lba - Starting LBA
-   * @param {number} count - Number of sectors
-   * @returns {boolean} True if valid
-   */
-  validate_range(lba, count) {
-    if (lba < 0 || count <= 0) {
-      return false;
-    }
-    if (lba + count > this.sectors) {
-      return false;
-    }
-    return true;
-  }
-  /**
-   * Update last access time
-   */
-  update_access_time() {
-    this.last_access_time = Date.now();
-  }
-};
-function format_ext2(buf, size) {
-  const BLOCK_SZ = 1024;
-  const SECT_SZ = 512;
-  const EXT2_MAGIC = 61267;
-  const total_blocks = size / BLOCK_SZ >>> 0;
-  const blocks_per_group = total_blocks;
-  const nblock_groups = 1;
-  const inodes_per_group = 214;
-  const INODE_STRUCT_SZ = 140;
-  const inode_table_size_blocks = inodes_per_group * INODE_STRUCT_SZ / BLOCK_SZ >>> 0;
-  const sblock_sector = 1024 / SECT_SZ >>> 0;
-  const gdesc_sector = (1024 + BLOCK_SZ) / SECT_SZ >>> 0;
-  const bb_sector = (1024 + BLOCK_SZ + BLOCK_SZ * nblock_groups) / SECT_SZ >>> 0;
-  const ib_sector = (1024 + 2 * BLOCK_SZ + BLOCK_SZ * nblock_groups) / SECT_SZ >>> 0;
-  const it_sector = (1024 + 3 * BLOCK_SZ + BLOCK_SZ * nblock_groups) / SECT_SZ >>> 0;
-  const sblock_off = sblock_sector * SECT_SZ;
-  const gdesc_off = gdesc_sector * SECT_SZ;
-  const bb_off = bb_sector * SECT_SZ;
-  const ib_off = ib_sector * SECT_SZ;
-  const it_off = it_sector * SECT_SZ;
-  const data_start_sector = it_sector + inode_table_size_blocks * 2;
-  const root_dir_sector = data_start_sector;
-  const root_dir_off = root_dir_sector * SECT_SZ;
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  function w8(off, v) {
-    buf[off] = v & 255;
-  }
-  function w16(off, v) {
-    dv.setUint16(off, v, true);
-  }
-  function w32(off, v) {
-    dv.setUint32(off, v, true);
-  }
-  function wstr(off, s) {
-    for (let i = 0; i < s.length; i++) buf[off + i] = s.charCodeAt(i);
-  }
-  const S = sblock_off;
-  w32(S + 0, inodes_per_group * nblock_groups);
-  w32(S + 4, total_blocks);
-  w32(S + 8, 0);
-  w32(S + 12, total_blocks - 40);
-  w32(S + 16, inodes_per_group - 2);
-  w32(S + 20, sblock_sector);
-  w32(S + 24, BLOCK_SZ);
-  w32(S + 28, 0);
-  w32(S + 32, blocks_per_group);
-  w32(S + 36, 0);
-  w32(S + 40, inodes_per_group);
-  w32(S + 44, 0);
-  w32(S + 48, 0);
-  w16(S + 52, 0);
-  w16(S + 54, 20);
-  w16(S + 56, EXT2_MAGIC);
-  w16(S + 58, 0);
-  w16(S + 60, 1);
-  w16(S + 62, 0);
-  w32(S + 64, 0);
-  w32(S + 68, 3600);
-  w32(S + 72, 5);
-  w32(S + 76, 0);
-  w16(S + 80, 0);
-  w16(S + 82, 0);
-  w32(S + 84, 0);
-  w16(S + 88, INODE_STRUCT_SZ);
-  w16(S + 90, 0);
-  w32(S + 92, 0);
-  w32(S + 96, 0);
-  w32(S + 100, 0);
-  wstr(S + 120, "Primary");
-  w32(S + 200, 0);
-  const free_blocks = blocks_per_group - (3 + inode_table_size_blocks + nblock_groups);
-  const G = gdesc_off;
-  w32(G + 0, bb_sector);
-  w32(G + 4, ib_sector);
-  w32(G + 8, it_sector);
-  w16(G + 12, free_blocks & 65535);
-  w16(G + 14, inodes_per_group - 2);
-  w16(G + 16, 1);
-  w16(G + 18, 0);
-  w32(G + 20, inode_table_size_blocks);
-  w32(G + 24, gdesc_sector);
-  w32(G + 28, 0);
-  buf[bb_off] = 128;
-  buf[ib_off] = 128;
-  const EXT2_DIR = 2;
-  const M_EXT2 = 61267 & 255;
-  const EXT2_OS_JSOS = 5;
-  const ROOT_MODE = 256 | 128 | 64 | 32 | 8 | 4 | 1;
-  const I0 = it_off + 0 * INODE_STRUCT_SZ;
-  w8(I0 + 0, M_EXT2);
-  w32(I0 + 4, 0);
-  w16(I0 + 8, ROOT_MODE);
-  w32(I0 + 12, EXT2_DIR);
-  w32(I0 + 20, 0);
-  w16(I0 + 42, 2);
-  w16(I0 + 44, 0);
-  w16(I0 + 48, EXT2_OS_JSOS);
-  const I1 = it_off + 1 * INODE_STRUCT_SZ;
-  w8(I1 + 0, M_EXT2);
-  w32(I1 + 4, 1);
-  w16(I1 + 8, ROOT_MODE);
-  w32(I1 + 12, EXT2_DIR);
-  w32(I1 + 20, BLOCK_SZ);
-  w16(I1 + 42, 2);
-  w16(I1 + 44, 2);
-  w16(I1 + 48, EXT2_OS_JSOS);
-  w32(I1 + 52, root_dir_sector);
-  const EXT2_HARDLINK = 8;
-  let D = root_dir_off;
-  w32(D + 0, 1);
-  w16(D + 4, 10);
-  w8(D + 6, 1);
-  w8(D + 7, EXT2_HARDLINK);
-  wstr(D + 8, ".");
-  buf[D + 9] = 0;
-  D = root_dir_off + 10;
-  w32(D + 0, 1);
-  w16(D + 4, 11);
-  w8(D + 6, 2);
-  w8(D + 7, EXT2_HARDLINK);
-  wstr(D + 8, "..");
-  buf[D + 10] = 0;
-  dbg_log("EXT2: Formatted " + (size >> 20) + "MB virtual disk (" + total_blocks + " blocks, root dir at sector " + root_dir_sector + ")", LOG_DISK);
-}
-var RAMVirtualDisk = class extends VirtualDisk {
-  constructor(size = DEFAULT_DISK_SIZE) {
-    super(size);
-    this.disk_type = DISK_TYPE_RAM;
-    this.data = new Uint8Array(size);
-    format_ext2(this.data, size);
-    dbg_log("RAM Virtual Disk created: " + Math.round(size / (1024 * 1024)) + "MB", LOG_DISK);
-  }
-  async read_sectors(lba, count) {
-    if (!this.validate_range(lba, count)) {
-      throw new Error("Invalid LBA range: " + lba + "+" + count);
-    }
-    this.update_access_time();
-    const start_byte = lba * this.sector_size;
-    const length = count * this.sector_size;
-    const result = new Uint8Array(length);
-    result.set(this.data.subarray(start_byte, start_byte + length));
-    dbg_log("RAM Disk read: LBA=" + lba + " count=" + count + " bytes=" + length, LOG_DISK);
-    return result;
-  }
-  async write_sectors(lba, data) {
-    if (this.read_only) {
-      throw new Error("Disk is read-only");
-    }
-    const count = Math.floor(data.length / this.sector_size);
-    if (!this.validate_range(lba, count)) {
-      throw new Error("Invalid LBA range: " + lba + "+" + count);
-    }
-    this.update_access_time();
-    const start_byte = lba * this.sector_size;
-    const length = count * this.sector_size;
-    this.data.set(data.subarray(0, length), start_byte);
-    dbg_log("RAM Disk write: LBA=" + lba + " count=" + count + " bytes=" + length, LOG_DISK);
-    return count;
-  }
-  /**
-   * Fill disk with pattern (useful for testing)
-   * @param {number} pattern - Byte pattern to fill with
-   */
-  fill_pattern(pattern = 0) {
-    this.data.fill(pattern);
-    dbg_log("RAM Disk filled with pattern " + h(pattern), LOG_DISK);
-  }
-  /**
-   * Load disk image from buffer
-   * @param {Uint8Array} buffer - Disk image data
-   */
-  load_from_buffer(buffer) {
-    const copy_size = Math.min(buffer.length, this.data.length);
-    this.data.set(buffer.subarray(0, copy_size));
-    dbg_log("RAM Disk loaded " + copy_size + " bytes from buffer", LOG_DISK);
-  }
-};
-var BufferVirtualDisk = class extends VirtualDisk {
-  constructor(buffer) {
-    super(buffer.length);
-    this.disk_type = DISK_TYPE_BUFFER;
-    this.data = buffer;
-    dbg_log("Buffer Virtual Disk created: " + Math.round(buffer.length / (1024 * 1024)) + "MB", LOG_DISK);
-  }
-  async read_sectors(lba, count) {
-    if (!this.validate_range(lba, count)) {
-      throw new Error("Invalid LBA range: " + lba + "+" + count);
-    }
-    this.update_access_time();
-    const start_byte = lba * this.sector_size;
-    const length = count * this.sector_size;
-    const result = new Uint8Array(length);
-    result.set(this.data.subarray(start_byte, start_byte + length));
-    return result;
-  }
-  async write_sectors(lba, data) {
-    if (this.read_only) {
-      throw new Error("Disk is read-only");
-    }
-    const count = Math.floor(data.length / this.sector_size);
-    if (!this.validate_range(lba, count)) {
-      throw new Error("Invalid LBA range: " + lba + "+" + count);
-    }
-    this.update_access_time();
-    const start_byte = lba * this.sector_size;
-    const length = count * this.sector_size;
-    this.data.set(data.subarray(0, length), start_byte);
-    return count;
-  }
-};
-var DurableObjectVirtualDisk = class extends VirtualDisk {
-  constructor(durable_object_id, size = DEFAULT_DISK_SIZE) {
-    super(size);
-    this.disk_type = DISK_TYPE_DURABLE;
-    this.durable_object_id = durable_object_id;
-    this.cache = /* @__PURE__ */ new Map();
-    this.cache_size = 1024;
-    this.dirty_blocks = /* @__PURE__ */ new Set();
-    this.pending_writes = /* @__PURE__ */ new Map();
-    dbg_log("Durable Object Virtual Disk created: ID=" + durable_object_id + " size=" + Math.round(size / (1024 * 1024)) + "MB", LOG_DISK);
-  }
-  async read_sectors(lba, count) {
-    if (!this.validate_range(lba, count)) {
-      throw new Error("Invalid LBA range: " + lba + "+" + count);
-    }
-    this.update_access_time();
-    const result = new Uint8Array(count * this.sector_size);
-    let result_offset = 0;
-    for (let i = 0; i < count; i++) {
-      const sector_lba = lba + i;
-      const sector_data = await this.read_single_sector(sector_lba);
-      result.set(sector_data, result_offset);
-      result_offset += this.sector_size;
-    }
-    dbg_log("Durable Object read: LBA=" + lba + " count=" + count, LOG_DISK);
-    return result;
-  }
-  async write_sectors(lba, data) {
-    if (this.read_only) {
-      throw new Error("Disk is read-only");
-    }
-    const count = Math.floor(data.length / this.sector_size);
-    if (!this.validate_range(lba, count)) {
-      throw new Error("Invalid LBA range: " + lba + "+" + count);
-    }
-    this.update_access_time();
-    for (let i = 0; i < count; i++) {
-      const sector_lba = lba + i;
-      const sector_offset = i * this.sector_size;
-      const sector_data = data.subarray(sector_offset, sector_offset + this.sector_size);
-      await this.write_single_sector(sector_lba, sector_data);
-    }
-    dbg_log("Durable Object write: LBA=" + lba + " count=" + count, LOG_DISK);
-    return count;
-  }
-  /**
-   * Read a single sector, using cache if available
-   * @param {number} lba - Sector LBA
-   * @returns {Promise<Uint8Array>} Sector data
-   */
-  async read_single_sector(lba) {
-    if (this.cache.has(lba)) {
-      const cached_data = this.cache.get(lba);
-      this.cache.delete(lba);
-      this.cache.set(lba, cached_data);
-      return new Uint8Array(cached_data);
-    }
-    const sector_data = await this.read_from_durable_object(lba);
-    this.add_to_cache(lba, sector_data);
-    return sector_data;
-  }
-  /**
-   * Write a single sector to cache and mark dirty
-   * @param {number} lba - Sector LBA
-   * @param {Uint8Array} data - Sector data
-   */
-  async write_single_sector(lba, data) {
-    this.cache.set(lba, new Uint8Array(data));
-    this.dirty_blocks.add(lba);
-    this.evict_cache_if_needed();
-  }
-  /**
-   * Add sector to cache with LRU eviction
-   * @param {number} lba - Sector LBA
-   * @param {Uint8Array} data - Sector data
-   */
-  add_to_cache(lba, data) {
-    this.cache.set(lba, new Uint8Array(data));
-    this.evict_cache_if_needed();
-  }
-  /**
-   * Evict cache entries if over limit
-   */
-  evict_cache_if_needed() {
-    while (this.cache.size > this.cache_size) {
-      const oldest_lba = this.cache.keys().next().value;
-      if (this.dirty_blocks.has(oldest_lba)) {
-        this.write_to_durable_object(oldest_lba, this.cache.get(oldest_lba)).catch((error) => {
-          dbg_log("Durable Object background write failed: " + error.message, LOG_DISK);
-        });
-        this.dirty_blocks.delete(oldest_lba);
-      }
-      this.cache.delete(oldest_lba);
-    }
-  }
-  /**
-   * Read sector from Durable Object
-   * @param {number} lba - Sector LBA
-   * @returns {Promise<Uint8Array>} Sector data
-   */
-  async read_from_durable_object(lba) {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        const data = new Uint8Array(this.sector_size);
-        for (let i = 0; i < this.sector_size; i++) {
-          data[i] = lba * this.sector_size + i & 255;
-        }
-        resolve(data);
-      }, 1);
-    });
-  }
-  /**
-   * Write sector to Durable Object
-   * @param {number} lba - Sector LBA
-   * @param {Uint8Array} data - Sector data
-   * @returns {Promise<void>}
-   */
-  async write_to_durable_object(lba, data) {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        dbg_log("Durable Object: Wrote sector " + lba, LOG_DISK);
-        resolve();
-      }, 2);
-    });
-  }
-  /**
-   * Flush all dirty blocks to persistent storage
-   */
-  async flush() {
-    const dirty_lbas = Array.from(this.dirty_blocks);
-    if (dirty_lbas.length === 0) {
-      return;
-    }
-    dbg_log("Durable Object flush: " + dirty_lbas.length + " dirty blocks", LOG_DISK);
-    const write_promises = dirty_lbas.map((lba) => {
-      const sector_data = this.cache.get(lba);
-      if (sector_data) {
-        return this.write_to_durable_object(lba, sector_data);
-      }
-      return Promise.resolve();
-    });
-    await Promise.all(write_promises);
-    this.dirty_blocks.clear();
-    dbg_log("Durable Object flush completed", LOG_DISK);
-  }
-  /**
-   * Get cache statistics
-   */
-  get_cache_stats() {
-    return {
-      cache_entries: this.cache.size,
-      cache_limit: this.cache_size,
-      dirty_blocks: this.dirty_blocks.size,
-      hit_ratio: this.cache_hits / (this.cache_hits + this.cache_misses) || 0
-    };
-  }
-};
-var VirtualDiskManager = class {
-  constructor() {
-    this.disks = /* @__PURE__ */ new Map();
-    this.default_disk_size = DEFAULT_DISK_SIZE;
-    dbg_log("Virtual Disk Manager initialized", LOG_DISK);
-  }
-  /**
-   * Create a virtual disk for a port
-   * @param {number} port - Port number
-   * @param {string} type - Disk type (ram, durable, buffer, file)
-   * @param {Object} options - Disk options
-   * @returns {VirtualDisk} Created disk
-   */
-  create_disk(port, type = DISK_TYPE_RAM, options = {}) {
-    let disk;
-    const size = options.size || this.default_disk_size;
-    switch (type) {
-      case DISK_TYPE_RAM:
-        disk = new RAMVirtualDisk(size);
-        break;
-      case DISK_TYPE_DURABLE:
-        const do_id = options.durable_object_id || "disk_port_" + port;
-        disk = new DurableObjectVirtualDisk(do_id, size);
-        break;
-      case DISK_TYPE_BUFFER:
-        if (!options.buffer) {
-          throw new Error("Buffer must be provided for buffer disk");
-        }
-        disk = new BufferVirtualDisk(options.buffer);
-        break;
-      default:
-        throw new Error("Unsupported disk type: " + type);
-    }
-    if (options.read_only) {
-      disk.read_only = true;
-    }
-    this.disks.set(port, disk);
-    dbg_log("Virtual Disk Manager: Created " + type + " disk for port " + port, LOG_DISK);
-    return disk;
-  }
-  /**
-   * Get virtual disk for a port
-   * @param {number} port - Port number
-   * @returns {VirtualDisk|null} Virtual disk or null if not found
-   */
-  get_disk(port) {
-    return this.disks.get(port) || null;
-  }
-  /**
-   * Remove virtual disk for a port
-   * @param {number} port - Port number
-   */
-  remove_disk(port) {
-    const disk = this.disks.get(port);
-    if (disk) {
-      disk.flush().catch((error) => {
-        dbg_log("Error flushing disk during removal: " + error.message, LOG_DISK);
-      });
-    }
-    this.disks.delete(port);
-    dbg_log("Virtual Disk Manager: Removed disk for port " + port, LOG_DISK);
-  }
-  /**
-   * Flush all disks
-   */
-  async flush_all() {
-    const flush_promises = [];
-    for (const [port, disk] of this.disks) {
-      flush_promises.push(
-        disk.flush().catch((error) => {
-          dbg_log("Error flushing disk port " + port + ": " + error.message, LOG_DISK);
-        })
-      );
-    }
-    await Promise.all(flush_promises);
-    dbg_log("Virtual Disk Manager: Flushed all disks", LOG_DISK);
-  }
-  /**
-   * Get statistics for all disks
-   */
-  get_stats() {
-    const stats = {
-      total_disks: this.disks.size,
-      disk_info: {}
-    };
-    for (const [port, disk] of this.disks) {
-      stats.disk_info[port] = disk.get_info();
-    }
-    return stats;
-  }
-  /**
-   * Load disk from settings
-   * @param {number} port - Port number
-   * @param {Object} settings - Disk settings
-   */
-  load_disk_from_settings(port, settings) {
-    if (!settings) {
-      return this.create_disk(port, DISK_TYPE_RAM);
-    }
-    const type = settings.type || DISK_TYPE_RAM;
-    const options = {
-      size: settings.size,
-      read_only: settings.read_only,
-      buffer: settings.buffer,
-      durable_object_id: settings.durable_object_id
-    };
-    return this.create_disk(port, type, options);
-  }
+  this.medium_changed = MEDIUM_CHANGED_NONE;
 };
 
 // src/ahci.js
 var AHCI_MEM_ADDRESS = 4271898624;
-var AHCI_MEM_SIZE = 4096;
-var AHCI_MAX_PORTS = 32;
-var AHCI_MAX_CMDS = 32;
-var AHCI_FIS_SIZE = 256;
+var AHCI_MEM_SIZE = 131072;
+var PORT_COUNT = 4;
+var SLOT_COUNT = 32;
+var SECTOR_SIZE2 = 512;
 var HBA_CAP = 0;
 var HBA_GHC = 4;
 var HBA_IS = 8;
 var HBA_PI = 12;
 var HBA_VS = 16;
-var HBA_CCC_CTL = 20;
-var HBA_CCC_PORTS = 24;
-var HBA_EM_LOC = 28;
-var HBA_EM_CTL = 32;
 var HBA_CAP2 = 36;
-var HBA_BOHC = 40;
+var HBA_PORTS = 256;
+var HBA_PORT_SIZE = 128;
+var CAP = PORT_COUNT - 1 | SLOT_COUNT - 1 << 8 | 1 << 18 | 2 << 20;
+var VERSION_1_3 = 66304;
+var GHC_HR = 1 << 0;
+var GHC_IE = 1 << 1;
+var GHC_AE = 1 << 31;
 var PORT_CLB = 0;
-var PORT_CLBU = 4;
 var PORT_FB = 8;
-var PORT_FBU = 12;
 var PORT_IS = 16;
 var PORT_IE = 20;
 var PORT_CMD = 24;
@@ -12999,831 +10983,513 @@ var PORT_SCTL = 44;
 var PORT_SERR = 48;
 var PORT_SACT = 52;
 var PORT_CI = 56;
-var PORT_SNTF = 60;
-var CAP_NP_MASK = 31;
-var CAP_SXS = 1 << 5;
-var CAP_EMS = 1 << 6;
-var CAP_CCCS = 1 << 7;
-var CAP_NCS_SHIFT = 8;
-var CAP_PSC = 1 << 13;
-var CAP_SSC = 1 << 14;
-var CAP_PMD = 1 << 15;
-var CAP_FBSS = 1 << 16;
-var CAP_SPM = 1 << 17;
-var CAP_SAM = 1 << 18;
-var CAP_SNZO = 1 << 19;
-var CAP_ISS_SHIFT = 20;
-var CAP_SCLO = 1 << 24;
-var CAP_SAL = 1 << 25;
-var CAP_SALP = 1 << 26;
-var CAP_SSS = 1 << 27;
-var CAP_SMPS = 1 << 28;
-var CAP_SSNTF = 1 << 29;
-var CAP_SNCQ = 1 << 30;
-var CAP_S64A = 1 << 31;
-var GHC_HR = 1 << 0;
-var GHC_IE = 1 << 1;
-var GHC_MRSM = 1 << 2;
-var GHC_AE = 1 << 31;
 var CMD_ST = 1 << 0;
 var CMD_SUD = 1 << 1;
 var CMD_POD = 1 << 2;
-var CMD_CLO = 1 << 3;
 var CMD_FRE = 1 << 4;
-var CMD_MPSS = 1 << 13;
 var CMD_FR = 1 << 14;
 var CMD_CR = 1 << 15;
-var CMD_CPS = 1 << 16;
-var CMD_PMA = 1 << 17;
-var CMD_HPCP = 1 << 18;
-var CMD_MPSP = 1 << 19;
-var CMD_CPD = 1 << 20;
-var CMD_ESP = 1 << 21;
-var CMD_FBSCP = 1 << 22;
-var CMD_APSTE = 1 << 23;
-var CMD_ATAPI = 1 << 24;
-var CMD_DLAE = 1 << 25;
-var CMD_ALPE = 1 << 26;
-var CMD_ASP = 1 << 27;
-var PORT_IRQ_DHRS = 1 << 0;
-var PORT_IRQ_PSS = 1 << 1;
-var PORT_IRQ_DSS = 1 << 2;
-var PORT_IRQ_SDBS = 1 << 3;
-var PORT_IRQ_UFS = 1 << 4;
-var PORT_IRQ_DPS = 1 << 5;
-var PORT_IRQ_PCS = 1 << 6;
-var PORT_IRQ_DMPS = 1 << 7;
-var PORT_IRQ_PRCS = 1 << 22;
-var PORT_IRQ_IPMS = 1 << 23;
-var PORT_IRQ_OFS = 1 << 24;
-var PORT_IRQ_INFS = 1 << 26;
-var PORT_IRQ_IFS = 1 << 27;
-var PORT_IRQ_HBDS = 1 << 28;
-var PORT_IRQ_HBFS = 1 << 29;
-var PORT_IRQ_TFES = 1 << 30;
-var PORT_IRQ_CPDS = 1 << 31;
+var CMD_WRITABLE = CMD_ST | CMD_SUD | CMD_POD | CMD_FRE;
+var IS_DHRS = 1 << 0;
+var IS_PSS = 1 << 1;
+var IS_TFES = 1 << 30;
 var SIG_ATA = 257;
-function AHCIController(cpu, bus, disk_options) {
+var SSTS_PRESENT = 291;
+var ATA_SR_DRDY2 = 64;
+var ATA_SR_DSC2 = 16;
+var ATA_SR_ERR2 = 1;
+var ATA_ER_ABRT2 = 4;
+var ATA_ER_IDNF = 16;
+var FIS_TYPE_REG_H2D = 39;
+var FIS_TYPE_REG_D2H = 52;
+var FIS_TYPE_PIO_SETUP = 95;
+var RFIS_PIO_SETUP = 32;
+var RFIS_D2H = 64;
+var ATA_CMD_READ_DMA2 = 200;
+var ATA_CMD_READ_DMA_EXT2 = 37;
+var ATA_CMD_WRITE_DMA2 = 202;
+var ATA_CMD_WRITE_DMA_EXT2 = 53;
+var ATA_CMD_FLUSH_CACHE2 = 231;
+var ATA_CMD_FLUSH_CACHE_EXT2 = 234;
+var ATA_CMD_IDENTIFY = 236;
+var ATA_CMD_SET_FEATURES2 = 239;
+var ATA_CMD_READ_VERIFY = 64;
+var ATA_CMD_READ_VERIFY_EXT = 66;
+var ATA_CMD_STANDBY_IMMEDIATE2 = 224;
+var ATA_CMD_IDLE_IMMEDIATE2 = 225;
+var ATA_CMD_CHECK_POWER_MODE = 229;
+var ATA_CMD_INIT_DEVICE_PARAMETERS = 145;
+var ATA_CMD_RECALIBRATE = 16;
+function AHCIController(cpu, disks) {
   this.cpu = cpu;
-  this.bus = bus;
-  this.disk_options = disk_options || {};
-  this.cap = 0;
-  this.ghc = 0;
-  this.is = 0;
-  this.pi = 0;
-  this.vs = 0;
-  this.ccc_ctl = 0;
-  this.ccc_ports = 0;
-  this.em_loc = 0;
-  this.em_ctl = 0;
-  this.cap2 = 0;
-  this.bohc = 0;
-  this.num_ports = 4;
-  this.ports = [];
-  for (let i = 0; i < this.num_ports; i++) {
-    this.ports[i] = new AHCIPort(this, i);
-    this.ports[i].cmd_processor.port = this.ports[i];
-  }
-  this.init_hba_capabilities();
-  this.init_pci_device();
-  this.init_mmio();
-  this.init_smp_support();
-  this.smp_memory_manager = new AHCISMPMemoryManager(this.cpu, this.cpu.shared_memory);
-  this.dma_manager = new AHCIDMAManager(this.smp_memory_manager, this.cpu);
-  this.msi_manager = new AHCIMSIManager(this);
-  this.disk_manager = new VirtualDiskManager();
-  this.init_default_disks();
-  dbg_log("AHCI Controller initialized with " + this.num_ports + " ports", LOG_DISK);
-}
-AHCIController.prototype.init_hba_capabilities = function() {
-  this.cap = this.num_ports - 1 & CAP_NP_MASK | // Number of ports
-  AHCI_MAX_CMDS - 1 << CAP_NCS_SHIFT | // Number of command slots  
-  CAP_SNCQ | // Native Command Queuing
-  CAP_SSNTF | // SNotification Register
-  CAP_SALP | // Aggressive Link PM
-  CAP_SAL | // Activity LED
-  3 << CAP_ISS_SHIFT | // 6 Gbps interface speed
-  CAP_PMD | // PIO Multiple DRQ
-  CAP_SSC | // Slumber State Capable
-  CAP_PSC;
-  this.cap2 = 0;
-  this.vs = 66305;
-  this.pi = 0;
-  this.ghc = GHC_AE;
-};
-AHCIController.prototype.init_pci_device = function() {
   this.name = "ahci";
-  this.pci_id = 31 << 3;
-  const bar5_lo = AHCI_MEM_ADDRESS & 255;
-  const bar5_hi1 = AHCI_MEM_ADDRESS >> 8 & 255;
-  const bar5_hi2 = AHCI_MEM_ADDRESS >> 16 & 255;
-  const bar5_hi3 = AHCI_MEM_ADDRESS >> 24 & 255;
-  this.pci_space = [
-    // 0x00: Vendor ID = 0x8086 (Intel)
-    134,
-    128,
-    // 0x02: Device ID = 0x2922 (ICH9 AHCI)
-    34,
-    41,
-    // 0x04: Command = Bus Master + Memory Space (0x0006)
-    6,
-    0,
-    // 0x06: Status = capabilities list present (0x0010)
-    16,
-    0,
-    // 0x08: Revision ID = 0x02
-    2,
-    // 0x09: Programming Interface = 0x01 (AHCI 1.0)
-    1,
-    // 0x0A: Subclass = 0x06 (SATA)
-    6,
-    // 0x0B: Class code = 0x01 (Mass Storage)
-    1,
-    // 0x0C: Cache Line Size
-    0,
-    // 0x0D: Latency Timer
-    0,
-    // 0x0E: Header Type = 0x00 (standard, single function)
-    0,
-    // 0x0F: BIST
-    0,
-    // 0x10: BAR0 – not used (0)
-    0,
-    0,
-    0,
-    0,
-    // 0x14: BAR1 – not used (0)
-    0,
-    0,
-    0,
-    0,
-    // 0x18: BAR2 – not used (0)
-    0,
-    0,
-    0,
-    0,
-    // 0x1C: BAR3 – not used (0)
-    0,
-    0,
-    0,
-    0,
-    // 0x20: BAR4 – not used (0)
-    0,
-    0,
-    0,
-    0,
-    // 0x24: BAR5 – AHCI ABAR (memory, 32-bit, non-prefetchable)
-    bar5_lo,
-    bar5_hi1,
-    bar5_hi2,
-    bar5_hi3,
-    // 0x28: CardBus CIS pointer
-    0,
-    0,
-    0,
-    0,
-    // 0x2C: Subsystem Vendor ID = 0x8086
-    134,
-    128,
-    // 0x2E: Subsystem ID = 0x2922
-    34,
-    41,
-    // 0x30: Expansion ROM base (disabled)
-    0,
-    0,
-    0,
-    0,
-    // 0x34: Capabilities pointer = 0x80
-    128,
-    0,
-    0,
-    0,
-    // 0x38: Reserved
-    0,
-    0,
-    0,
-    0,
-    // 0x3C: Interrupt Line = 0x0B (IRQ 11), Interrupt Pin = 0x01 (INTA#)
-    11,
-    1,
-    // 0x3E: Min Grant, Max Latency
-    0,
-    0,
-    // 0x40 onwards – device-specific / capabilities / padding
-    // 64 bytes of capability area + 128 bytes padding = 192 bytes → total = 64+192=256
-    ...new Array(192).fill(0)
-  ];
-  this.pci_bars = [
-    void 0,
-    // BAR0
-    void 0,
-    // BAR1
-    void 0,
-    // BAR2
-    void 0,
-    // BAR3
-    void 0,
-    // BAR4
-    { size: AHCI_MEM_SIZE }
-    // BAR5: AHCI ABAR
-  ];
-  this.cpu.devices.pci.register_device(this);
-  this.cpu.devices.ahci = this;
-};
-AHCIController.prototype.init_mmio = function() {
-  const MMAP_BLOCK_SIZE2 = 1 << 17;
-  const mmap_base = AHCI_MEM_ADDRESS & ~(MMAP_BLOCK_SIZE2 - 1);
-  const abar = AHCI_MEM_ADDRESS >>> 0;
-  const read32 = (addr) => {
-    const offset = (addr >>> 0) - abar;
-    if (offset < 0 || offset >= AHCI_MEM_SIZE) {
-      return 0;
-    }
-    return this.read_hba_register(offset) >>> 0;
-  };
-  const write32 = (addr, value) => {
-    const offset = (addr >>> 0) - abar;
-    if (offset < 0 || offset >= AHCI_MEM_SIZE) return;
-    this.write_hba_register(offset, value);
-  };
-  const read8 = (addr) => {
-    const dword_addr = addr & ~3;
-    const byte_shift = (addr & 3) << 3;
-    const dword_val = read32(dword_addr);
-    return dword_val >> byte_shift & 255;
-  };
-  const write8 = (addr, value) => {
-    const dword_addr = addr & ~3;
-    const byte_shift = (addr & 3) << 3;
-    const old_val = read32(dword_addr);
-    const new_val = old_val & ~(255 << byte_shift) | (value & 255) << byte_shift;
-    write32(dword_addr, new_val);
-  };
-  this.cpu.io.mmap_register(
-    mmap_base,
-    MMAP_BLOCK_SIZE2,
-    read8,
-    write8,
-    read32,
-    write32
-  );
-  dbg_log("AHCI: MMIO registered at " + h(mmap_base >>> 0, 8) + " covering ABAR at " + h(AHCI_MEM_ADDRESS >>> 0, 8), LOG_DISK);
-};
-AHCIController.prototype.init_smp_support = function() {
-  this.smp_enabled = typeof SharedArrayBuffer !== "undefined" && typeof this.cpu.shared_memory !== "undefined";
-  if (this.smp_enabled) {
-    dbg_log("AHCI: SMP support enabled with SharedArrayBuffer", LOG_DISK);
-    this.init_shared_memory_regions();
-  } else {
-    dbg_log("AHCI: Running in single-CPU mode", LOG_DISK);
-  }
-  this.cpu_slot_allocation = new Array(8).fill(0);
-  this.cpu_id = this.cpu.cpu_id || 0;
-};
-AHCIController.prototype.init_shared_memory_regions = function() {
-  this.shared_command_lists = new Uint32Array(AHCI_MAX_PORTS * AHCI_MAX_CMDS * 8);
-  this.shared_fis_buffers = new Uint8Array(AHCI_MAX_PORTS * AHCI_FIS_SIZE);
-  this.shared_slot_status = new Int32Array(AHCI_MAX_PORTS * AHCI_MAX_CMDS);
-  dbg_log("AHCI: Shared memory regions initialized", LOG_DISK);
-};
-AHCIController.prototype.init_default_disks = function() {
-  const opts = this.disk_options || {};
-  const DEFAULT_DISK_SIZE2 = 32 * 1024 * 1024;
-  if (opts.hda) {
-    this.disk_manager.create_disk(0, "buffer", { buffer: opts.hda });
-    dbg_log("AHCI: Port 0 using hda buffer (" + opts.hda.byteLength + " bytes)", LOG_DISK);
-  } else {
-    const disk_size = opts.ahci_disk_size > 0 ? opts.ahci_disk_size : DEFAULT_DISK_SIZE2;
-    this.disk_manager.create_disk(0, "ram", { size: disk_size });
-    dbg_log("AHCI: Port 0 using blank " + (disk_size >> 20) + "MB RAM disk", LOG_DISK);
-  }
-  if (this.num_ports > 1) {
-    if (opts.hdb) {
-      this.disk_manager.create_disk(1, "buffer", { buffer: opts.hdb });
-      dbg_log("AHCI: Port 1 using hdb buffer", LOG_DISK);
-    } else {
-      this.disk_manager.create_disk(1, "ram", { size: DEFAULT_DISK_SIZE2 });
-    }
-  }
-  for (let i = 0; i < this.num_ports; i++) {
-    const disk = this.disk_manager.get_disk(i);
-    if (disk && this.ports[i].cmd_processor) {
-      this.ports[i].cmd_processor.virtual_disk = disk;
-      this.ports[i].cmd_processor.disk_size = disk.size;
-      this.ports[i].has_device = true;
-    }
-  }
-  this.pi = 0;
-  let device_count = 0;
-  for (let i = 0; i < this.num_ports; i++) {
-    if (this.ports[i] && this.ports[i].has_device) {
-      this.pi |= 1 << i;
-      device_count++;
-    }
-  }
-  this.cap = this.cap & ~31 | (device_count > 0 ? device_count - 1 : 0) & 31;
-  dbg_log("AHCI: PI=" + this.pi.toString(16) + " (" + device_count + " devices)", LOG_DISK);
-  dbg_log("AHCI: Virtual disks initialized", LOG_DISK);
-};
-AHCIController.prototype.read_hba_register = function(offset) {
-  dbg_log("AHCI HBA READ offset=" + offset.toString(16), LOG_DISK);
-  if (offset < 256) {
-    let val;
-    switch (offset) {
-      case HBA_CAP:
-        val = this.cap;
-        break;
-      case HBA_GHC:
-        val = this.ghc;
-        break;
-      case HBA_IS:
-        val = this.is;
-        break;
-      case HBA_PI:
-        val = this.pi;
-        break;
-      case HBA_VS:
-        val = this.vs;
-        break;
-      case HBA_CCC_CTL:
-        val = this.ccc_ctl;
-        break;
-      case HBA_CCC_PORTS:
-        val = this.ccc_ports;
-        break;
-      case HBA_EM_LOC:
-        val = this.em_loc;
-        break;
-      case HBA_EM_CTL:
-        val = this.em_ctl;
-        break;
-      case HBA_CAP2:
-        val = this.cap2;
-        break;
-      case HBA_BOHC:
-        val = this.bohc;
-        break;
-      default:
-        dbg_log("AHCI: Unknown HBA register read at offset " + h(offset), LOG_DISK);
-        return 0;
-    }
-    return val;
-  }
-  const port_num = offset - 256 >> 7;
-  const port_offset = offset - 256 & 127;
-  if (port_num >= this.num_ports) {
-    dbg_log("AHCI: Invalid port " + port_num + " register read", LOG_DISK);
-    return 0;
-  }
-  return this.ports[port_num].read_register(port_offset);
-};
-AHCIController.prototype.write_hba_register = function(offset, value) {
-  dbg_log("AHCI HBA WRITE offset=" + offset.toString(16) + " value=" + value.toString(16), LOG_DISK);
-  if (offset < 256) {
-    switch (offset) {
-      case HBA_CAP:
-        dbg_log("AHCI: Attempt to write read-only CAP register", LOG_DISK);
-        break;
-      case HBA_GHC:
-        this.write_global_host_control(value);
-        break;
-      case HBA_IS:
-        this.is &= ~value;
-        this.update_global_interrupt();
-        break;
-      case HBA_PI:
-        dbg_log("AHCI: Attempt to write read-only PI register", LOG_DISK);
-        break;
-      case HBA_VS:
-        dbg_log("AHCI: Attempt to write read-only VS register", LOG_DISK);
-        break;
-      case HBA_CCC_CTL:
-        this.ccc_ctl = value;
-        break;
-      case HBA_CCC_PORTS:
-        this.ccc_ports = value;
-        break;
-      case HBA_EM_LOC:
-        this.em_loc = value;
-        break;
-      case HBA_EM_CTL:
-        this.em_ctl = value;
-        break;
-      case HBA_CAP2:
-        dbg_log("AHCI: Attempt to write read-only CAP2 register", LOG_DISK);
-        break;
-      case HBA_BOHC:
-        this.bohc = value;
-        break;
-      default:
-        dbg_log("AHCI: Unknown HBA register write at offset " + h(offset) + " value " + h(value), LOG_DISK);
-        break;
-    }
-    return;
-  }
-  const port_num = offset - 256 >> 7;
-  const port_offset = offset - 256 & 127;
-  if (port_num >= this.num_ports) {
-    dbg_log("AHCI: Invalid port " + port_num + " register write", LOG_DISK);
-    return;
-  }
-  this.ports[port_num].write_register(port_offset, value);
-};
-AHCIController.prototype.write_global_host_control = function(value) {
-  const old_ghc = this.ghc;
-  if (value & GHC_HR) {
-    dbg_log("AHCI: HBA Reset requested", LOG_DISK);
-    this.reset_hba();
-    return;
-  }
-  this.ghc = value & ~GHC_HR | GHC_AE;
-  if (this.ghc & GHC_IE && !(old_ghc & GHC_IE)) {
-    dbg_log("AHCI: Global interrupts enabled", LOG_DISK);
-    this.update_global_interrupt();
-  } else if (!(this.ghc & GHC_IE) && old_ghc & GHC_IE) {
-    dbg_log("AHCI: Global interrupts disabled", LOG_DISK);
-    this.clear_global_interrupt();
-  }
-};
-AHCIController.prototype.reset_hba = function() {
-  dbg_log("AHCI: Performing HBA reset", LOG_DISK);
+  dbg_assert(disks.length <= PORT_COUNT);
   this.ghc = GHC_AE;
-  this.is = 0;
-  this.ccc_ctl = 0;
-  this.ccc_ports = 0;
-  this.em_ctl = 0;
-  this.bohc = 0;
-  for (let i = 0; i < this.num_ports; i++) {
-    this.ports[i].reset();
+  this.interrupt_status = 0;
+  this.ports = [];
+  for (let i = 0; i < PORT_COUNT; i++) {
+    this.ports.push(new AHCIPort(this, i, disks[i]));
   }
-  this.clear_global_interrupt();
+  this.pci_id = 31 << 3;
+  this.pci_space = [
+    // 8086:2922, memory space and bus master enabled
+    134,
+    128,
+    34,
+    41,
+    6,
+    0,
+    0,
+    0,
+    // revision, AHCI 1.0 programming interface, SATA, mass storage
+    2,
+    1,
+    6,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    // BAR5: the HBA registers
+    0,
+    0,
+    0,
+    0,
+    AHCI_MEM_ADDRESS & 255,
+    AHCI_MEM_ADDRESS >> 8 & 255,
+    AHCI_MEM_ADDRESS >> 16 & 255,
+    AHCI_MEM_ADDRESS >>> 24,
+    0,
+    0,
+    0,
+    0,
+    134,
+    128,
+    34,
+    41,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0
+  ];
+  this.pci_bars = [void 0, void 0, void 0, void 0, void 0, { size: AHCI_MEM_SIZE }];
+  cpu.io.mmap_register(
+    AHCI_MEM_ADDRESS,
+    AHCI_MEM_SIZE,
+    (addr) => this.read32(addr & ~3) >>> 8 * (addr & 3) & 255,
+    (addr, value) => {
+      const shift = 8 * (addr & 3);
+      this.write32(addr & ~3, this.read32(addr & ~3) & ~(255 << shift) | value << shift);
+    },
+    (addr) => this.read32(addr),
+    (addr, value) => this.write32(addr, value)
+  );
+  cpu.devices.pci.register_device(this);
+}
+AHCIController.prototype.read32 = function(addr) {
+  const offset = addr - AHCI_MEM_ADDRESS;
+  if (offset >= HBA_PORTS) {
+    const port = this.ports[offset - HBA_PORTS >> 7];
+    return port ? port.read(offset & HBA_PORT_SIZE - 1) : 0;
+  }
+  switch (offset) {
+    case HBA_CAP:
+      return CAP;
+    case HBA_GHC:
+      return this.ghc;
+    case HBA_IS:
+      return this.interrupt_status;
+    case HBA_PI:
+      return (1 << PORT_COUNT) - 1;
+    case HBA_VS:
+      return VERSION_1_3;
+    case HBA_CAP2:
+      return 0;
+    default:
+      dbg_log("ahci: read from unknown register " + h(offset), LOG_DISK);
+      return 0;
+  }
 };
-AHCIController.prototype.update_global_interrupt = function() {
-  if (!(this.ghc & GHC_IE) || this.is === 0) {
+AHCIController.prototype.write32 = function(addr, value) {
+  const offset = addr - AHCI_MEM_ADDRESS;
+  if (offset >= HBA_PORTS) {
+    const port = this.ports[offset - HBA_PORTS >> 7];
+    port && port.write(offset & HBA_PORT_SIZE - 1, value);
     return;
   }
-  this.deliver_interrupt();
+  switch (offset) {
+    case HBA_GHC:
+      if (value & GHC_HR) {
+        this.ghc = GHC_AE;
+        this.interrupt_status = 0;
+        this.ports.forEach((port) => port.reset());
+      } else {
+        this.ghc = GHC_AE | value & GHC_IE;
+      }
+      this.update_irq();
+      break;
+    case HBA_IS:
+      this.interrupt_status &= ~value;
+      this.update_irq();
+      break;
+    default:
+      dbg_log("ahci: write to read-only or unknown register " + h(offset) + ": " + h(value >>> 0), LOG_DISK);
+  }
 };
-AHCIController.prototype.clear_global_interrupt = function() {
-  if (this.cpu.devices && this.cpu.devices.pci) {
+AHCIController.prototype.update_irq = function() {
+  for (const port of this.ports) {
+    if (port.interrupt_status & port.interrupt_enable) {
+      this.interrupt_status |= 1 << port.index;
+    }
+  }
+  if (this.interrupt_status && this.ghc & GHC_IE) {
+    this.cpu.devices.pci.raise_irq(this.pci_id);
+  } else {
     this.cpu.devices.pci.lower_irq(this.pci_id);
   }
 };
-AHCIController.prototype.deliver_interrupt = function() {
-  if (this.msi_manager) {
-    for (let port = 0; port < this.num_ports; port++) {
-      if (this.is & 1 << port) {
-        this.msi_manager.deliver_port_interrupt(port);
-        break;
-      }
-    }
-  } else {
-    if (this.cpu.devices && this.cpu.devices.pci) {
-      this.cpu.devices.pci.raise_irq(this.pci_id);
-    }
-  }
+AHCIController.prototype.is_busy = function() {
+  return this.ports.some((port) => port.running);
 };
-function AHCIPort(controller, port_num) {
+AHCIController.prototype.get_state = function() {
+  return [this.ghc, this.interrupt_status, this.ports.map((port) => port.get_state())];
+};
+AHCIController.prototype.set_state = function(state) {
+  this.ghc = state[0];
+  this.interrupt_status = state[1];
+  this.ports.forEach((port, i) => port.set_state(state[2][i]));
+  this.update_irq();
+};
+function AHCIPort(controller, index, disk) {
   this.controller = controller;
-  this.port_num = port_num;
-  this.clb = 0;
-  this.clbu = 0;
-  this.fb = 0;
-  this.fbu = 0;
-  this.is = 0;
-  this.ie = 0;
-  this.cmd = 0;
-  this.tfd = 0;
-  this.sig = 0;
-  this.ssts = 0;
-  this.sctl = 0;
-  this.serr = 0;
-  this.sact = 0;
-  this.ci = 0;
-  this.sntf = 0;
-  this.running_commands = new Array(AHCI_MAX_CMDS).fill(null);
-  this.command_timeout_id = new Array(AHCI_MAX_CMDS).fill(null);
-  this.cmd_processor = new AHCICommandProcessor(controller, port_num);
+  this.cpu = controller.cpu;
+  this.index = index;
+  this.disk = disk;
+  this.sector_count = disk ? Math.floor(disk.byteLength / SECTOR_SIZE2) : 0;
+  this.running = false;
   this.reset();
-  dbg_log("AHCI Port " + port_num + " initialized", LOG_DISK);
 }
 AHCIPort.prototype.reset = function() {
-  this.cmd &= ~(CMD_ST | CMD_FRE | CMD_CR | CMD_FR);
-  this.is = 0;
-  this.serr = 0;
-  this.ci = 0;
-  this.sact = 0;
-  this.ssts = 0;
-  this.sig = SIG_ATA;
-  this.tfd = 80;
-  for (let i = 0; i < AHCI_MAX_CMDS; i++) {
-    if (this.command_timeout_id[i]) {
-      clearTimeout(this.command_timeout_id[i]);
-      this.command_timeout_id[i] = null;
-    }
-    this.running_commands[i] = null;
-  }
-  dbg_log("AHCI Port " + this.port_num + " reset", LOG_DISK);
+  this.command_list_base = 0;
+  this.fis_base = 0;
+  this.interrupt_status = 0;
+  this.interrupt_enable = 0;
+  this.command = CMD_SUD | CMD_POD;
+  this.sata_control = 0;
+  this.sata_error = 0;
+  this.sata_active = 0;
+  this.command_issue = 0;
+  this.task_file = this.disk ? ATA_SR_DRDY2 | ATA_SR_DSC2 : 127;
 };
-AHCIPort.prototype.read_register = function(offset) {
+AHCIPort.prototype.read = function(offset) {
   switch (offset) {
     case PORT_CLB:
-      return this.clb;
-    case PORT_CLBU:
-      return this.clbu;
+      return this.command_list_base;
     case PORT_FB:
-      return this.fb;
-    case PORT_FBU:
-      return this.fbu;
+      return this.fis_base;
     case PORT_IS:
-      return this.is;
+      return this.interrupt_status;
     case PORT_IE:
-      return this.ie;
+      return this.interrupt_enable;
     case PORT_CMD:
-      return this.cmd;
+      return this.command;
     case PORT_TFD:
-      return this.tfd;
+      return this.task_file;
     case PORT_SIG:
-      return this.sig;
+      return this.disk ? SIG_ATA : -1;
     case PORT_SSTS:
-      return this.ssts;
+      return this.disk ? SSTS_PRESENT : 0;
     case PORT_SCTL:
-      return this.sctl;
+      return this.sata_control;
     case PORT_SERR:
-      return this.serr;
+      return this.sata_error;
     case PORT_SACT:
-      return this.sact;
+      return this.sata_active;
     case PORT_CI:
-      return this.ci;
-    case PORT_SNTF:
-      return this.sntf;
+      return this.command_issue;
+    // the upper halves of the 64-bit addresses and the unused registers
     default:
-      dbg_log("AHCI Port " + this.port_num + ": Unknown register read at offset " + h(offset), LOG_DISK);
       return 0;
   }
 };
-AHCIPort.prototype.write_register = function(offset, value) {
+AHCIPort.prototype.write = function(offset, value) {
   switch (offset) {
     case PORT_CLB:
-      this.clb = value & 4294966272;
-      break;
-    case PORT_CLBU:
-      this.clbu = value;
+      this.command_list_base = value & ~1023;
       break;
     case PORT_FB:
-      this.fb = value & 4294967040;
-      break;
-    case PORT_FBU:
-      this.fbu = value;
+      this.fis_base = value & ~255;
       break;
     case PORT_IS:
-      this.is &= ~value;
-      this.update_port_interrupt();
+      this.interrupt_status &= ~value;
+      this.controller.update_irq();
       break;
     case PORT_IE:
-      this.ie = value;
-      this.update_port_interrupt();
+      this.interrupt_enable = value;
+      this.controller.update_irq();
       break;
     case PORT_CMD:
-      this.write_command_register(value);
-      break;
-    case PORT_TFD:
-      dbg_log("AHCI Port " + this.port_num + ": Attempt to write read-only TFD register", LOG_DISK);
-      break;
-    case PORT_SIG:
-      dbg_log("AHCI Port " + this.port_num + ": Attempt to write read-only SIG register", LOG_DISK);
-      break;
-    case PORT_SSTS:
-      dbg_log("AHCI Port " + this.port_num + ": Attempt to write read-only SSTS register", LOG_DISK);
+      this.command = value & CMD_WRITABLE | (value & CMD_ST ? CMD_CR : 0) | (value & CMD_FRE ? CMD_FR : 0);
+      this.run_next_command();
       break;
     case PORT_SCTL:
-      this.sctl = value;
-      this.handle_sata_control(value);
+      if ((this.sata_control & 15) === 1 && (value & 15) === 0 && this.disk) {
+        this.task_file = ATA_SR_DRDY2 | ATA_SR_DSC2;
+        this.send_d2h_fis(ATA_SR_DRDY2 | ATA_SR_DSC2, 1);
+      }
+      this.sata_control = value;
       break;
     case PORT_SERR:
-      this.serr &= ~value;
+      this.sata_error &= ~value;
       break;
     case PORT_SACT:
-      this.sact |= value;
+      this.sata_active |= value;
       break;
     case PORT_CI:
-      this.issue_commands(value);
+      this.command_issue |= value;
+      this.run_next_command();
       break;
-    case PORT_SNTF:
-      this.sntf &= ~value;
+  }
+};
+AHCIPort.prototype.run_next_command = function() {
+  if (this.running || !(this.command & CMD_ST) || !this.command_issue) {
+    return;
+  }
+  const slot = Math.clz32(this.command_issue & -this.command_issue) ^ 31;
+  const header_addr = this.command_list_base + slot * 32;
+  const header = this.cpu.read32s(header_addr);
+  const table_addr = this.cpu.read32s(header_addr + 8);
+  const fis = this.cpu.read_blob(table_addr, 20);
+  const prdt_length = header >>> 16;
+  this.command = this.command & ~(31 << 8) | slot << 8;
+  if (fis[0] !== FIS_TYPE_REG_H2D || !(fis[1] & 128)) {
+    this.finish(slot, header_addr, 0, 0);
+    return;
+  }
+  const command = fis[2];
+  const is_ext = command === ATA_CMD_READ_DMA_EXT2 || command === ATA_CMD_WRITE_DMA_EXT2;
+  const lba = is_ext ? fis[4] + fis[5] * 256 + fis[6] * 65536 + fis[8] * 16777216 + fis[9] * 4294967296 : fis[4] | fis[5] << 8 | fis[6] << 16 | (fis[7] & 15) << 24;
+  const count = is_ext ? fis[12] | fis[13] << 8 || 65536 : fis[12] || 256;
+  dbg_log("ahci" + this.index + ": command " + h(command, 2) + " lba=" + h(lba) + " count=" + h(count), LOG_DISK);
+  if (!this.disk) {
+    this.finish(slot, header_addr, 0, ATA_ER_ABRT2);
+    return;
+  }
+  switch (command) {
+    case ATA_CMD_IDENTIFY: {
+      const length = this.write_to_prdt(table_addr, prdt_length, this.identify());
+      this.send_pio_setup_fis(length);
+      this.finish(slot, header_addr, length, 0);
+      break;
+    }
+    case ATA_CMD_READ_DMA2:
+    case ATA_CMD_READ_DMA_EXT2:
+      if (lba + count > this.sector_count) {
+        this.finish(slot, header_addr, 0, ATA_ER_IDNF);
+        break;
+      }
+      this.running = true;
+      this.disk.get(lba * SECTOR_SIZE2, count * SECTOR_SIZE2, (data) => {
+        this.running = false;
+        this.finish(slot, header_addr, this.write_to_prdt(table_addr, prdt_length, data), 0);
+      });
+      break;
+    case ATA_CMD_WRITE_DMA2:
+    case ATA_CMD_WRITE_DMA_EXT2:
+      if (lba + count > this.sector_count) {
+        this.finish(slot, header_addr, 0, ATA_ER_IDNF);
+        break;
+      }
+      this.running = true;
+      this.disk.set(lba * SECTOR_SIZE2, this.read_from_prdt(table_addr, prdt_length, count * SECTOR_SIZE2), () => {
+        this.running = false;
+        this.finish(slot, header_addr, count * SECTOR_SIZE2, 0);
+      });
+      break;
+    case ATA_CMD_FLUSH_CACHE2:
+    case ATA_CMD_FLUSH_CACHE_EXT2:
+    case ATA_CMD_SET_FEATURES2:
+    case ATA_CMD_READ_VERIFY:
+    case ATA_CMD_READ_VERIFY_EXT:
+    case ATA_CMD_STANDBY_IMMEDIATE2:
+    case ATA_CMD_IDLE_IMMEDIATE2:
+    case ATA_CMD_CHECK_POWER_MODE:
+    case ATA_CMD_INIT_DEVICE_PARAMETERS:
+    case ATA_CMD_RECALIBRATE:
+      this.finish(slot, header_addr, 0, 0);
       break;
     default:
-      dbg_log("AHCI Port " + this.port_num + ": Unknown register write at offset " + h(offset) + " value " + h(value), LOG_DISK);
-      break;
+      dbg_log("ahci" + this.index + ": unimplemented command " + h(command, 2), LOG_DISK);
+      this.finish(slot, header_addr, 0, ATA_ER_ABRT2);
   }
 };
-AHCIPort.prototype.write_command_register = function(value) {
-  const old_cmd = this.cmd;
-  let new_cr = old_cmd & CMD_CR;
-  let new_fr = old_cmd & CMD_FR;
-  if (value & CMD_ST && !(old_cmd & CMD_ST)) {
-    if (this.clb || this.clbu) {
-      new_cr = CMD_CR;
-      dbg_log("AHCI Port " + this.port_num + ": Command processing started", LOG_DISK);
-    }
-  } else if (!(value & CMD_ST)) {
-    new_cr = 0;
-    if (old_cmd & CMD_ST) {
-      dbg_log("AHCI Port " + this.port_num + ": Command processing stopped", LOG_DISK);
-    }
+AHCIPort.prototype.finish = function(slot, header_addr, byte_count, error) {
+  this.cpu.write32(header_addr + 4, byte_count);
+  this.task_file = error ? ATA_SR_DRDY2 | ATA_SR_ERR2 | error << 8 : ATA_SR_DRDY2 | ATA_SR_DSC2;
+  this.command_issue &= ~(1 << slot);
+  this.send_d2h_fis(this.task_file & 255, error);
+  if (error) {
+    this.interrupt_status |= IS_TFES;
   }
-  if (value & CMD_FRE && !(old_cmd & CMD_FRE)) {
-    if (this.fb || this.fbu) {
-      new_fr = CMD_FR;
-      dbg_log("AHCI Port " + this.port_num + ": FIS processing started", LOG_DISK);
-    }
-  } else if (!(value & CMD_FRE)) {
-    new_fr = 0;
-    if (old_cmd & CMD_FRE) {
-      dbg_log("AHCI Port " + this.port_num + ": FIS processing stopped", LOG_DISK);
-    }
-  }
-  if (value & CMD_SUD && this.has_device && (this.ssts & 15) === 0) {
-    this.ssts = 275;
-    this.sig = 257;
-    this.tfd = 80;
-  }
-  this.cmd = value & ~(CMD_CR | CMD_FR) | new_cr | new_fr;
+  this.controller.update_irq();
+  this.run_next_command();
 };
-AHCIPort.prototype.handle_sata_control = function(value) {
-  const det = value & 15;
-  switch (det) {
-    case 0:
-      break;
-    case 1:
-      this.ssts = 275;
-      this.sig = SIG_ATA;
-      dbg_log("AHCI Port " + this.port_num + ": SATA device detected", LOG_DISK);
-      break;
-    case 4:
-      this.ssts = 0;
-      this.sig = 4294967295;
-      dbg_log("AHCI Port " + this.port_num + ": SATA interface disabled", LOG_DISK);
-      break;
+AHCIPort.prototype.send_d2h_fis = function(status, error) {
+  if (this.command & CMD_FRE) {
+    const fis = new Uint8Array(20);
+    fis[0] = FIS_TYPE_REG_D2H;
+    fis[1] = 1 << 6;
+    fis[2] = status;
+    fis[3] = error;
+    fis[12] = 1;
+    this.cpu.write_blob(fis, this.fis_base + RFIS_D2H);
   }
+  this.interrupt_status |= IS_DHRS;
+  this.controller.update_irq();
 };
-AHCIPort.prototype.issue_commands = function(ci_mask) {
-  if (!(this.cmd & CMD_ST)) {
-    dbg_log("AHCI Port " + this.port_num + ": CI write with ST=0, auto-starting command engine", LOG_DISK);
-    this.cmd |= CMD_ST | CMD_CR;
+AHCIPort.prototype.send_pio_setup_fis = function(length) {
+  if (this.command & CMD_FRE) {
+    const fis = new Uint8Array(20);
+    fis[0] = FIS_TYPE_PIO_SETUP;
+    fis[1] = 1 << 6 | 1 << 5;
+    fis[2] = ATA_SR_DRDY2 | ATA_SR_DSC2 | 8;
+    fis[15] = ATA_SR_DRDY2 | ATA_SR_DSC2;
+    fis[16] = length & 255;
+    fis[17] = length >> 8;
+    this.cpu.write_blob(fis, this.fis_base + RFIS_PIO_SETUP);
   }
-  const new_commands = ci_mask & ~this.ci;
-  for (let slot = 0; slot < AHCI_MAX_CMDS; slot++) {
-    if (!(new_commands & 1 << slot)) continue;
-    this.ci |= 1 << slot;
-    this.process_command_slot(slot);
-  }
+  this.interrupt_status |= IS_PSS;
 };
-AHCIPort.prototype.process_command_slot = function(slot) {
-  dbg_log("AHCI Port " + this.port_num + ": Processing command slot " + slot + " (sync)", LOG_DISK);
-  this.running_commands[slot] = {
-    start_time: Date.now(),
-    slot
+AHCIPort.prototype.prdt_entries = function(table_addr, prdt_length) {
+  const entries = [];
+  for (let i = 0; i < prdt_length; i++) {
+    const entry_addr = table_addr + 128 + i * 16;
+    entries.push({
+      addr: this.cpu.read32s(entry_addr) >>> 0,
+      length: (this.cpu.read32s(entry_addr + 12) & 4194303) + 1
+    });
+  }
+  return entries;
+};
+AHCIPort.prototype.write_to_prdt = function(table_addr, prdt_length, data) {
+  let offset = 0;
+  for (const { addr, length } of this.prdt_entries(table_addr, prdt_length)) {
+    const count = Math.min(length, data.length - offset);
+    if (count <= 0) {
+      break;
+    }
+    this.cpu.write_blob(data.subarray(offset, offset + count), addr);
+    offset += count;
+  }
+  return offset;
+};
+AHCIPort.prototype.read_from_prdt = function(table_addr, prdt_length, length) {
+  const data = new Uint8Array(length);
+  let offset = 0;
+  for (const entry of this.prdt_entries(table_addr, prdt_length)) {
+    const count = Math.min(entry.length, length - offset);
+    if (count <= 0) {
+      break;
+    }
+    data.set(this.cpu.read_blob(entry.addr, count), offset);
+    offset += count;
+  }
+  return data;
+};
+AHCIPort.prototype.identify = function() {
+  const data = new Uint16Array(256);
+  const set_string = (word, length, string) => {
+    string = string.padEnd(2 * length);
+    for (let i = 0; i < length; i++) {
+      data[word + i] = string.charCodeAt(2 * i) << 8 | string.charCodeAt(2 * i + 1);
+    }
   };
-  this.cmd_processor.process_command_sync(slot);
-};
-AHCIPort.prototype.complete_command = function(slot) {
-  dbg_log("AHCI Port " + this.port_num + ": Command slot " + slot + " completed", LOG_DISK);
-  this.ci &= ~(1 << slot);
-  this.sact &= ~(1 << slot);
-  if (this.command_timeout_id[slot]) {
-    clearTimeout(this.command_timeout_id[slot]);
-    this.command_timeout_id[slot] = null;
-  }
-  this.running_commands[slot] = null;
-  this.is |= PORT_IRQ_DHRS;
-  this.update_port_interrupt();
-};
-AHCIPort.prototype.update_port_interrupt = function() {
-  const pending_interrupts = this.is & this.ie;
-  if (pending_interrupts) {
-    this.controller.is |= 1 << this.port_num;
-    this.controller.update_global_interrupt();
-  } else {
-    this.controller.is &= ~(1 << this.port_num);
-    if (this.controller.is === 0) {
-      this.controller.clear_global_interrupt();
-    }
-  }
+  const cylinders = Math.min(16383, Math.floor(this.sector_count / (16 * 63)));
+  const sectors28 = Math.min(this.sector_count, 268435455);
+  data[0] = 64;
+  data[1] = cylinders;
+  data[3] = 16;
+  data[6] = 63;
+  set_string(10, 10, "STRATUM" + this.index);
+  set_string(23, 4, "1.0");
+  set_string(27, 20, "Stratum SATA Disk");
+  data[47] = 32768;
+  data[49] = 768;
+  data[50] = 16384;
+  data[53] = 6;
+  data[60] = sectors28 & 65535;
+  data[61] = sectors28 >>> 16;
+  data[63] = 7;
+  data[64] = 3;
+  data[76] = 6;
+  data[80] = 496;
+  data[81] = 41;
+  data[82] = 16384;
+  data[83] = 29696;
+  data[84] = 16384;
+  data[85] = 16384;
+  data[86] = 13312;
+  data[87] = 16384;
+  data[88] = 8255;
+  data[93] = 0;
+  data[100] = this.sector_count & 65535;
+  data[101] = this.sector_count >>> 16 & 65535;
+  data[102] = Math.floor(this.sector_count / 4294967296) & 65535;
+  return new Uint8Array(data.buffer);
 };
 AHCIPort.prototype.get_state = function() {
-  return {
-    clb: this.clb,
-    clbu: this.clbu,
-    fb: this.fb,
-    fbu: this.fbu,
-    is: this.is,
-    ie: this.ie,
-    cmd: this.cmd,
-    tfd: this.tfd,
-    sig: this.sig,
-    ssts: this.ssts,
-    sctl: this.sctl,
-    serr: this.serr,
-    sact: this.sact,
-    ci: this.ci,
-    sntf: this.sntf,
-    running_commands: this.running_commands.slice(),
-    cmd_processor: this.cmd_processor ? this.cmd_processor.get_state() : null
-  };
+  return [
+    this.command_list_base,
+    this.fis_base,
+    this.interrupt_status,
+    this.interrupt_enable,
+    this.command,
+    this.sata_control,
+    this.sata_error,
+    this.sata_active,
+    this.command_issue,
+    this.task_file
+  ];
 };
 AHCIPort.prototype.set_state = function(state) {
-  this.clb = state.clb;
-  this.clbu = state.clbu;
-  this.fb = state.fb;
-  this.fbu = state.fbu;
-  this.is = state.is;
-  this.ie = state.ie;
-  this.cmd = state.cmd;
-  this.tfd = state.tfd;
-  this.sig = state.sig;
-  this.ssts = state.ssts;
-  this.sctl = state.sctl;
-  this.serr = state.serr;
-  this.sact = state.sact;
-  this.ci = state.ci;
-  this.sntf = state.sntf;
-  this.running_commands = state.running_commands || new Array(AHCI_MAX_CMDS).fill(null);
-  if (state.cmd_processor && this.cmd_processor) {
-    this.cmd_processor.set_state(state.cmd_processor);
-  }
-  for (let i = 0; i < AHCI_MAX_CMDS; i++) {
-    if (this.command_timeout_id[i]) {
-      clearTimeout(this.command_timeout_id[i]);
-      this.command_timeout_id[i] = null;
-    }
-  }
-};
-AHCIController.prototype.get_state = function() {
-  return {
-    // HBA global registers
-    cap: this.cap,
-    ghc: this.ghc,
-    is: this.is,
-    pi: this.pi,
-    vs: this.vs,
-    ccc_ctl: this.ccc_ctl,
-    ccc_ports: this.ccc_ports,
-    em_loc: this.em_loc,
-    em_ctl: this.em_ctl,
-    cap2: this.cap2,
-    bohc: this.bohc,
-    // Ports state
-    ports: this.ports.map((port) => port.get_state()),
-    num_ports: this.num_ports,
-    // SMP state
-    cpu_slot_allocation: this.cpu_slot_allocation,
-    cpu_id: this.cpu_id,
-    smp_enabled: this.smp_enabled,
-    // SMP managers state
-    smp_memory_manager: this.smp_memory_manager ? this.smp_memory_manager.get_memory_stats() : null,
-    dma_manager: this.dma_manager ? this.dma_manager.get_dma_stats() : null,
-    msi_manager: this.msi_manager ? this.msi_manager.get_state() : null,
-    disk_manager: this.disk_manager ? this.disk_manager.get_stats() : null
-  };
-};
-AHCIController.prototype.set_state = function(state) {
-  this.cap = state.cap;
-  this.ghc = state.ghc;
-  this.is = state.is;
-  this.pi = state.pi;
-  this.vs = state.vs;
-  this.ccc_ctl = state.ccc_ctl;
-  this.ccc_ports = state.ccc_ports;
-  this.em_loc = state.em_loc;
-  this.em_ctl = state.em_ctl;
-  this.cap2 = state.cap2;
-  this.bohc = state.bohc;
-  this.num_ports = state.num_ports || 4;
-  for (let i = 0; i < this.num_ports; i++) {
-    if (state.ports && state.ports[i]) {
-      this.ports[i].set_state(state.ports[i]);
-    }
-  }
-  this.cpu_slot_allocation = state.cpu_slot_allocation || new Array(8).fill(0);
-  this.cpu_id = state.cpu_id || 0;
-  this.smp_enabled = state.smp_enabled || false;
-  if (!this.smp_memory_manager) {
-    this.smp_memory_manager = new AHCISMPMemoryManager(this.cpu, this.cpu.shared_memory);
-  }
-  if (!this.dma_manager) {
-    this.dma_manager = new AHCIDMAManager(this.smp_memory_manager, this.cpu);
-  }
-  if (!this.msi_manager) {
-    this.msi_manager = new AHCIMSIManager(this);
-    if (state.msi_manager) {
-      this.msi_manager.set_state(state.msi_manager);
-    }
-  }
-  if (!this.disk_manager) {
-    this.disk_manager = new VirtualDiskManager();
-    this.init_default_disks();
-  }
+  this.command_list_base = state[0];
+  this.fis_base = state[1];
+  this.interrupt_status = state[2];
+  this.interrupt_enable = state[3];
+  this.command = state[4];
+  this.sata_control = state[5];
+  this.sata_error = state[6];
+  this.sata_active = state[7];
+  this.command_issue = state[8];
+  this.task_file = state[9];
 };
 
 // src/virtio_net.js
@@ -14108,6 +11774,9 @@ function ScreenAdapter(options, screen_fill_buffer) {
     const gfx_width = text_mode_width * font_width;
     const row_extra_1_y = 0;
     const row_extra_2_y = font_height;
+    if (gfx_width === 0) {
+      return 0;
+    }
     let n_rows_rendered = 0;
     for (let row_i = 0, row_y = 0, txt_i = 0; row_i < text_mode_height; ++row_i, row_y += font_height) {
       if (!changed_rows[row_i]) {
@@ -14116,7 +11785,7 @@ function ScreenAdapter(options, screen_fill_buffer) {
       }
       ++n_rows_rendered;
       offscreen_extra_context.clearRect(0, row_extra_2_y, gfx_width, font_height);
-      let fg_rgba, fg_x, bg_rgba, bg_x;
+      let fg_rgba = void 0, fg_x, bg_rgba = void 0, bg_x;
       for (let col_x = 0; col_x < gfx_width; col_x += font_width, txt_i += TEXT_BUF_COMPONENT_SIZE) {
         const chr = text_mode_data[txt_i + CHARACTER_INDEX];
         const chr_flags = text_mode_data[txt_i + FLAGS_INDEX];
@@ -14334,6 +12003,14 @@ function ScreenAdapter(options, screen_fill_buffer) {
     paused = false;
     cursor_element.classList.add("blinking-cursor");
   };
+  this.clear_text_state = function() {
+    font_width = null;
+    font_height = null;
+    text_mode_width = null;
+    text_mode_height = null;
+    font_page_a = null;
+    font_page_b = null;
+  };
   this.set_mode = function(graphical) {
     mode = graphical ? MODE_GRAPHICAL : options.use_graphical_text ? MODE_GRAPHICAL_TEXT : MODE_TEXT;
     if (mode === MODE_TEXT) {
@@ -14404,6 +12081,7 @@ function ScreenAdapter(options, screen_fill_buffer) {
       return;
     }
     changed_rows = new Int8Array(rows);
+    changed_rows.fill(1);
     text_mode_data = new Int32Array(cols * rows * TEXT_BUF_COMPONENT_SIZE);
     text_mode_width = cols;
     text_mode_height = rows;
@@ -14616,6 +12294,10 @@ function DummyScreenAdapter(options) {
   };
   this.continue = function() {
   };
+  this.clear_text_state = function() {
+    text_mode_width = null;
+    text_mode_height = null;
+  };
   this.set_mode = function(graphical) {
     is_graphical = graphical;
   };
@@ -14701,6 +12383,7 @@ function VGAScreen(cpu, bus, screen, vga_memory_size) {
   this.screen_height = 0;
   this.virtual_width = 0;
   this.virtual_height = 0;
+  this.screen_bpp = 0;
   this.layers = [];
   this.start_address = 0;
   this.start_address_latched = 0;
@@ -14856,7 +12539,7 @@ function VGAScreen(cpu, bus, screen, vga_memory_size) {
   io.register_write(966, this, this.port3C6_write);
   io.register_write(967, this, this.port3C7_write);
   io.register_read(967, this, this.port3C7_read);
-  io.register_write(968, this, this.port3C8_write);
+  io.register_write(968, this, this.port3C8_write, this.port3C8_write16);
   io.register_read(968, this, this.port3C8_read);
   io.register_write(969, this, this.port3C9_write);
   io.register_read(969, this, this.port3C9_read);
@@ -14875,9 +12558,10 @@ function VGAScreen(cpu, bus, screen, vga_memory_size) {
   });
   io.register_read(986, this, this.port3DA_read);
   io.register_read(954, this, this.port3DA_read);
-  this.dispi_index = -1;
+  this.dispi_index = 0;
   this.dispi_enable_value = 0;
   io.register_write(462, this, void 0, this.port1CE_write);
+  io.register_read(462, this, void 0, this.port1CE_read);
   io.register_write(463, this, void 0, this.port1CF_write);
   io.register_read(463, this, void 0, this.port1CF_read);
   const vga_offset = cpu.svga_allocate_memory(this.vga_memory_size) >>> 0;
@@ -14942,7 +12626,7 @@ VGAScreen.prototype.get_state = function() {
   state[36] = this.port_3DA_value;
   state[37] = this.dispi_index;
   state[38] = this.dispi_enable_value;
-  state[39] = this.svga_memory;
+  state[39] = this.cpu.ram_store ? void 0 : this.svga_memory;
   state[41] = this.attribute_controller_index;
   state[42] = this.offset_register;
   state[43] = this.planar_setreset;
@@ -15009,7 +12693,7 @@ VGAScreen.prototype.set_state = function(state) {
   this.port_3DA_value = state[36];
   this.dispi_index = state[37];
   this.dispi_enable_value = state[38];
-  this.svga_memory.set(state[39]);
+  state[39] && this.svga_memory.set(state[39]);
   this.attribute_controller_index = state[41];
   this.offset_register = state[42];
   this.planar_setreset = state[43];
@@ -15035,9 +12719,10 @@ VGAScreen.prototype.set_state = function(state) {
   this.character_map_select = state[63] === void 0 ? 0 : state[63];
   this.font_page_ab_enabled = state[64] === void 0 ? 0 : state[64];
   this.screen.set_mode(this.graphical_mode);
+  this.screen_width = 0;
+  this.screen_height = 0;
+  this.screen_bpp = 0;
   if (this.graphical_mode) {
-    this.screen_width = 0;
-    this.screen_height = 0;
     if (this.svga_enabled) {
       this.set_size_graphical(this.svga_width, this.svga_height, this.svga_width, this.svga_height, this.svga_bpp);
       this.update_layers();
@@ -15047,6 +12732,7 @@ VGAScreen.prototype.set_state = function(state) {
       this.complete_replot();
     }
   } else {
+    this.screen.clear_text_state();
     this.set_font_bitmap(true);
     this.set_size_text(this.max_cols, this.max_rows);
     this.set_font_page();
@@ -15406,12 +13092,13 @@ VGAScreen.prototype.set_size_graphical = function(width, height, virtual_width, 
   dbg_assert(this.graphical_mode);
   virtual_width = Math.max(virtual_width, 1);
   virtual_height = Math.max(virtual_height, 1);
-  const needs_update = this.screen_width !== width || this.screen_height !== height || this.virtual_width !== virtual_width || this.virtual_height !== virtual_height;
+  const needs_update = this.screen_width !== width || this.screen_height !== height || this.virtual_width !== virtual_width || this.virtual_height !== virtual_height || this.screen_bpp !== bpp;
   if (needs_update) {
     this.screen_width = width;
     this.screen_height = height;
     this.virtual_width = virtual_width;
     this.virtual_height = virtual_height;
+    this.screen_bpp = bpp;
     if (typeof ImageData !== "undefined") {
       const size = virtual_width * virtual_height;
       const offset = this.cpu.svga_allocate_dest_buffer(size) >>> 0;
@@ -15561,6 +13248,10 @@ VGAScreen.prototype.port3C0_write = function(value) {
           if (this.attribute_mode !== value) {
             var previous_mode = this.attribute_mode;
             this.attribute_mode = value;
+            if (this.svga_enabled && !(this.dispi_enable_value & 1)) {
+              this.svga_enabled = false;
+              this.svga_bank_offset = 0;
+            }
             const is_graphical = (value & 1) !== 0;
             if (!this.svga_enabled && this.graphical_mode !== is_graphical) {
               this.graphical_mode = is_graphical;
@@ -15712,14 +13403,18 @@ VGAScreen.prototype.port3C7_read = function() {
   return this.dac_state;
 };
 VGAScreen.prototype.port3C8_write = function(index) {
-  this.dac_color_index_write = index * 3;
+  this.dac_color_index_write = (index & 255) * 3;
   this.dac_state |= 3;
+};
+VGAScreen.prototype.port3C8_write16 = function(data) {
+  this.port3C8_write(data & 255);
+  this.port3C9_write(data >> 8 & 255);
 };
 VGAScreen.prototype.port3C8_read = function() {
   return this.dac_color_index_write / 3 & 255;
 };
 VGAScreen.prototype.port3C9_write = function(color_byte) {
-  var index = this.dac_color_index_write / 3 | 0, offset = this.dac_color_index_write % 3, color = this.vga256_palette[index];
+  var index = this.dac_color_index_write / 3 & 255, offset = this.dac_color_index_write % 3, color = this.vga256_palette[index];
   if ((this.dispi_enable_value & 32) === 0) {
     color_byte &= 63;
     const b = color_byte & 1;
@@ -15737,15 +13432,15 @@ VGAScreen.prototype.port3C9_write = function(color_byte) {
     this.vga256_palette[index] = color;
     this.complete_redraw();
   }
-  this.dac_color_index_write++;
+  this.dac_color_index_write = (this.dac_color_index_write + 1) % (256 * 3);
 };
 VGAScreen.prototype.port3C9_read = function() {
   dbg_log("3C9 read", LOG_VGA);
-  var index = this.dac_color_index_read / 3 | 0;
+  var index = this.dac_color_index_read / 3 & 255;
   var offset = this.dac_color_index_read % 3;
   var color = this.vga256_palette[index];
   var color8 = color >> (2 - offset) * 8 & 255;
-  this.dac_color_index_read++;
+  this.dac_color_index_read = (this.dac_color_index_read + 1) % (256 * 3);
   if (this.dispi_enable_value & 32) {
     return color8;
   } else {
@@ -16063,6 +13758,9 @@ VGAScreen.prototype.port3DA_read = function() {
   this.attribute_controller_index = -1;
   return value;
 };
+VGAScreen.prototype.port1CE_read = function() {
+  return this.dispi_index;
+};
 VGAScreen.prototype.port1CE_write = function(value) {
   this.dispi_index = value;
 };
@@ -16095,11 +13793,15 @@ VGAScreen.prototype.port1CF_write = function(value) {
       this.svga_bpp = value;
       break;
     case 4:
-      this.svga_enabled = (value & 1) === 1;
-      if (this.svga_enabled && (value & 128) === 0) {
-        this.svga_memory.fill(0);
-      }
       this.dispi_enable_value = value;
+      if (!(value & 1) && this.svga_enabled && this.cpu.flags[0] & FLAG_VM) {
+      } else {
+        this.svga_enabled = (value & 1) === 1;
+        if (this.svga_enabled && (value & 128) === 0) {
+          this.svga_memory.fill(0);
+          this.cpu.video_memory_mark_unsaved();
+        }
+      }
       break;
     case 5:
       dbg_log("SVGA bank offset: " + h(value << 16), LOG_VGA);
@@ -16138,10 +13840,12 @@ VGAScreen.prototype.port1CF_write = function(value) {
   } else {
     dbg_log("SVGA: disabled", LOG_VGA);
   }
-  if (this.svga_enabled && !was_enabled) {
-    this.svga_offset = 0;
-    this.svga_offset_x = 0;
-    this.svga_offset_y = 0;
+  if (this.svga_enabled && this.dispi_index === 4) {
+    if (!was_enabled) {
+      this.svga_offset = 0;
+      this.svga_offset_x = 0;
+      this.svga_offset_y = 0;
+    }
     this.graphical_mode = true;
     this.screen.set_mode(this.graphical_mode);
     this.set_size_graphical(this.svga_width, this.svga_height, this.svga_width, this.svga_height, this.svga_bpp);
@@ -16318,11 +14022,9 @@ VGAScreen.prototype.screen_fill_buffer = function() {
     let min_y = 0;
     let max_y = this.svga_height;
     if (this.svga_bpp === 8) {
-      const palette_ptr = this.cpu.svga_palette_get_ptr();
-      const wasm_palette = new Int32Array(this.cpu.wasm_memory.buffer, palette_ptr, 256);
+      const wasm_palette = new Int32Array(this.cpu.wasm_memory.buffer, this.cpu.svga_palette_get_ptr(), 256);
       wasm_palette.set(this.vga256_palette);
-      const pixel_count = this.screen_width * this.screen_height;
-      this.cpu.svga_fill_pixel_buffer_8bpp(pixel_count);
+      this.cpu.svga_fill_pixel_buffer_8bpp(this.svga_offset, this.screen_width * this.screen_height);
     } else {
       this.cpu.svga_fill_pixel_buffer(this.svga_bpp, this.svga_offset);
       const bytes_per_pixel = this.svga_bpp === 15 ? 2 : this.svga_bpp / 8;
@@ -16374,10 +14076,10 @@ VGAScreen.prototype.set_font_bitmap = function(font_plane_dirty) {
 };
 VGAScreen.prototype.set_font_page = function() {
   const linear_index_map = [0, 2, 4, 6, 1, 3, 5, 7];
-  const vga_index_A = (this.character_map_select & 12) >> 2 | (this.character_map_select & 32) >> 3;
-  const vga_index_B = this.character_map_select & 3 | (this.character_map_select & 16) >> 2;
-  this.font_page_ab_enabled = vga_index_A !== vga_index_B;
-  this.screen.set_font_page(linear_index_map[vga_index_A], linear_index_map[vga_index_B]);
+  const vga_index_a = (this.character_map_select & 12) >> 2 | (this.character_map_select & 32) >> 3;
+  const vga_index_b = this.character_map_select & 3 | (this.character_map_select & 16) >> 2;
+  this.font_page_ab_enabled = vga_index_a !== vga_index_b;
+  this.screen.set_font_page(linear_index_map[vga_index_a], linear_index_map[vga_index_b]);
   this.complete_redraw();
 };
 
@@ -17368,13 +15070,13 @@ FS.prototype.GetRecursiveList = function(dirid, list) {
   }
 };
 FS.prototype.RecursiveDelete = function(path) {
-  var toDelete = [];
+  var to_delete = [];
   var ids = this.SearchPath(path);
   if (ids.id === -1) return;
-  this.GetRecursiveList(ids.id, toDelete);
-  for (var i = toDelete.length - 1; i >= 0; i--) {
-    const ret = this.Unlink(toDelete[i].parentid, toDelete[i].name);
-    dbg_assert(ret === 0, "Filesystem RecursiveDelete failed at parent=" + toDelete[i].parentid + ", name='" + toDelete[i].name + "' with error code: " + -ret);
+  this.GetRecursiveList(ids.id, to_delete);
+  for (var i = to_delete.length - 1; i >= 0; i--) {
+    const ret = this.Unlink(to_delete[i].parentid, to_delete[i].name);
+    dbg_assert(ret === 0, "Filesystem RecursiveDelete failed at parent=" + to_delete[i].parentid + ", name='" + to_delete[i].name + "' with error code: " + -ret);
   }
 };
 FS.prototype.DeleteNode = function(path) {
@@ -18695,7 +16397,7 @@ var LINUX_BOOT_HDR_LOADFLAGS_LOADED_HIGH = 1 << 0;
 var LINUX_BOOT_HDR_LOADFLAGS_QUIET_FLAG = 1 << 5;
 var LINUX_BOOT_HDR_LOADFLAGS_KEEP_SEGMENTS = 1 << 6;
 var LINUX_BOOT_HDR_LOADFLAGS_CAN_USE_HEAPS = 1 << 7;
-function load_kernel(mem8, bzimage, initrd, cmdline) {
+function load_kernel(cpu, bzimage, initrd, cmdline) {
   dbg_log("Trying to load kernel of size " + bzimage.byteLength);
   const KERNEL_HIGH_ADDRESS = 1048576;
   const INITRD_ADDRESS = 64 << 20;
@@ -18757,9 +16459,7 @@ function load_kernel(mem8, bzimage, initrd, cmdline) {
   const cmd_line_ptr = base_ptr + heap_end;
   dbg_log("cmd_line_ptr=" + h(cmd_line_ptr));
   bzimage32[LINUX_BOOT_HDR_CMD_LINE_PTR >> 2] = cmd_line_ptr;
-  for (let i = 0; i < cmdline.length; i++) {
-    mem8[cmd_line_ptr + i] = cmdline.charCodeAt(i);
-  }
+  cpu.write_blob(Uint8Array.from(cmdline, (c) => c.charCodeAt(0)), cmd_line_ptr);
   const prot_mode_kernel_start = (setup_sects + 1) * 512;
   dbg_log("prot_mode_kernel_start=" + h(prot_mode_kernel_start));
   const real_mode_kernel = new Uint8Array(bzimage, 0, prot_mode_kernel_start);
@@ -18770,13 +16470,13 @@ function load_kernel(mem8, bzimage, initrd, cmdline) {
     ramdisk_address = INITRD_ADDRESS;
     ramdisk_size = initrd.byteLength;
     dbg_assert(KERNEL_HIGH_ADDRESS + protected_mode_kernel.length < ramdisk_address);
-    mem8.set(new Uint8Array(initrd), ramdisk_address);
+    cpu.write_blob(new Uint8Array(initrd), ramdisk_address);
   }
   bzimage32[LINUX_BOOT_HDR_RAMDISK_IMAGE >> 2] = ramdisk_address;
   bzimage32[LINUX_BOOT_HDR_RAMDISK_SIZE >> 2] = ramdisk_size;
   dbg_assert(base_ptr + real_mode_kernel.length < 655360);
-  mem8.set(real_mode_kernel, base_ptr);
-  mem8.set(protected_mode_kernel, KERNEL_HIGH_ADDRESS);
+  cpu.write_blob(real_mode_kernel, base_ptr);
+  cpu.write_blob(protected_mode_kernel, KERNEL_HIGH_ADDRESS);
   return {
     name: "genroms/kernel.bin",
     data: make_linux_boot_rom(real_mode_segment, heap_end)
@@ -18823,6 +16523,12 @@ function make_linux_boot_rom(real_mode_segment, heap_end) {
 }
 
 // src/cpu.js
+var RAM_EXTENT_SIZE = 65536;
+var RAM_PINNED_EXTENTS = 1048576 / RAM_EXTENT_SIZE;
+var RAM_SIZE_MAX = 3758096384;
+var FINALIZE_PENDING = 0;
+var FINALIZE_DONE = 1;
+var FINALIZE_UNAVAILABLE = 2;
 function CPU(bus, wm, stop_idling) {
   this.stop_idling = stop_idling;
   this.wm = wm;
@@ -18831,7 +16537,7 @@ function CPU(bus, wm, stop_idling) {
   const memory = this.wm.exports.memory;
   this.wasm_memory = memory;
   this.memory_size = view(Uint32Array, memory, 812, 1);
-  this.wasm_logical_memory_size = view(Uint32Array, memory, 1132, 1);
+  this.guest_memory_size = 0;
   this.mem8 = new Uint8Array(0);
   this.mem32s = new Int32Array(this.mem8.buffer);
   this.segment_is_null = view(Uint8Array, memory, 724, 8);
@@ -18844,7 +16550,6 @@ function CPU(bus, wm, stop_idling) {
   this.gdtr_size = view(Int32Array, memory, 572, 1);
   this.gdtr_offset = view(Int32Array, memory, 576, 1);
   this.tss_size_32 = view(Int32Array, memory, 1128, 1);
-  this.page_fault = view(Uint32Array, memory, 540, 8);
   this.cr = view(Int32Array, memory, 580, 8);
   this.cpl = view(Uint8Array, memory, 612, 1);
   this.is_32 = view(Int32Array, memory, 804, 1);
@@ -18901,6 +16606,8 @@ function CPU(bus, wm, stop_idling) {
   this.sreg = view(Uint16Array, memory, 668, 8);
   this.dreg = view(Int32Array, memory, 684, 8);
   this.reg_pdpte = view(Int32Array, memory, 968, 8);
+  this.efer = view(Uint32Array, memory, 1280, 2);
+  this.pat = view(Uint32Array, memory, 1288, 2);
   this.svga_dirty_bitmap_min_offset = view(Uint32Array, memory, 716, 1);
   this.svga_dirty_bitmap_max_offset = view(Uint32Array, memory, 720, 1);
   this.fw_value = [];
@@ -18953,92 +16660,116 @@ CPU.prototype.mmap_write128 = function(addr, value0, value1, value2, value3) {
   write_func32(addr + 8, value2);
   write_func32(addr + 12, value3);
 };
-CPU.prototype.swap_page_in = function(gpa, for_writing) {
-  if (this._swap_page_in_hook) {
-    return this._swap_page_in_hook(gpa, for_writing) | 0;
-  }
-  return -1;
-};
-CPU.prototype.resolveGPA = function(gpa) {
-  const page_gpa = gpa & ~4095;
-  const page_off = gpa & 4095;
-  if (page_gpa < this.memory_size[0]) {
-    return gpa;
-  }
-  if (this.pool_lookup) {
-    const frame2 = this.pool_lookup(page_gpa);
-    if (frame2 > 0) {
-      return frame2 + page_off;
+CPU.prototype.for_each_ram_piece = function(addr, length, for_writing, f) {
+  for (let done = 0; done < length; ) {
+    const piece_addr = addr + done >>> 0;
+    const count = Math.min(length - done, RAM_EXTENT_SIZE - (piece_addr & RAM_EXTENT_SIZE - 1));
+    const host = this.ram_host(piece_addr, for_writing) >>> 0;
+    if (!this.in_mapped_range(host)) {
+      f(host, done, count);
     }
-  }
-  const frame = this.swap_page_in(page_gpa, 0);
-  if (frame > 0) {
-    return frame + page_off;
-  }
-  return -1;
-};
-CPU.prototype.dma_read = function(gpa, size) {
-  const result = new Uint8Array(size);
-  let pos = 0;
-  while (pos < size) {
-    const page_offset = gpa + pos & 4095;
-    const chunk = Math.min(size - pos, 4096 - page_offset);
-    const resolved = this.resolveGPA(gpa + pos);
-    if (resolved >= 0 && resolved + chunk <= this.mem8.length) {
-      result.set(this.mem8.subarray(resolved, resolved + chunk), pos);
-    }
-    pos += chunk;
-  }
-  return result;
-};
-CPU.prototype.dma_write = function(gpa, data, size) {
-  if (size === void 0) size = data.length;
-  let pos = 0;
-  while (pos < size) {
-    const page_offset = gpa + pos & 4095;
-    const chunk = Math.min(size - pos, 4096 - page_offset);
-    const page_gpa = gpa + pos & ~4095;
-    let resolved;
-    if (page_gpa < this.memory_size[0]) {
-      resolved = gpa + pos;
-    } else {
-      if (this.pool_lookup) {
-        const frame = this.pool_lookup(page_gpa);
-        if (frame > 0) {
-          resolved = frame + page_offset;
-        }
-      }
-      if (resolved === void 0) {
-        const frame = this.swap_page_in(page_gpa, 1);
-        if (frame > 0) {
-          resolved = frame + page_offset;
-        }
-      }
-    }
-    if (resolved !== void 0 && resolved >= 0 && resolved + chunk <= this.mem8.length) {
-      this.mem8.set(data.subarray(pos, pos + chunk), resolved);
-    }
-    pos += chunk;
+    done += count;
   }
 };
-CPU.prototype.write_blob = function(blob, offset) {
+CPU.prototype.write_blob = function(blob, addr) {
   dbg_assert(blob && blob.length >= 0);
-  if (blob.length) {
-    dbg_assert(!this.in_mapped_range(offset));
-    dbg_assert(!this.in_mapped_range(offset + blob.length - 1));
-    this.jit_dirty_cache(offset, offset + blob.length);
-    this.mem8.set(blob, offset);
+  this.for_each_ram_piece(addr, blob.length, true, (host, done, count) => {
+    this.jit_dirty_cache(host, host + count);
+    this.mem8.set(count === blob.length ? blob : blob.slice(done, done + count), host);
+  });
+};
+CPU.prototype.read_blob = function(addr, length) {
+  const blob = new Uint8Array(length);
+  this.for_each_ram_piece(addr, length, false, (host, done, count) => {
+    blob.set(this.mem8.subarray(host, host + count), done);
+  });
+  return blob;
+};
+CPU.prototype.zero_memory = function(addr, length) {
+  this.for_each_ram_piece(addr, length, true, (host, done, count) => {
+    this.jit_dirty_cache(host, host + count);
+    this.mem8.fill(0, host, host + count);
+  });
+};
+CPU.prototype.ram_save_changed = function(store, max_extents) {
+  for (let saved = 0; saved < max_extents; ) {
+    const count = this.ram_take_dirty();
+    if (count === 0) {
+      return true;
+    }
+    const list = new Uint32Array(this.wasm_memory.buffer, this.ram_dirty_list(), 2 * count);
+    for (let i = 0; i < count; i++) {
+      store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_EXTENT_SIZE));
+    }
+    saved += count;
+  }
+  return false;
+};
+CPU.prototype.ram_save_low = function(store) {
+  for (let extent = 0; extent < RAM_PINNED_EXTENTS; extent++) {
+    const host = extent * RAM_EXTENT_SIZE;
+    if (!this.in_mapped_range(host)) {
+      store(extent, this.mem8.subarray(host, host + RAM_EXTENT_SIZE));
+    }
   }
 };
-CPU.prototype.read_blob = function(offset, length) {
-  if (length) {
-    dbg_assert(!this.in_mapped_range(offset));
-    dbg_assert(!this.in_mapped_range(offset + length - 1));
+CPU.prototype.ram_restore_from_store = function(stored_extents) {
+  const bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 65536 >> 3);
+  bitmap.fill(0);
+  for (const extent of stored_extents) {
+    bitmap[extent >> 3] |= 1 << (extent & 7);
   }
-  return this.mem8.subarray(offset, offset + length);
+  this.ram_restore();
+  this.jit_clear_all_funcs();
+};
+CPU.prototype.video_memory_unsaved = function() {
+  return new Uint16Array(
+    this.wasm_memory.buffer,
+    this.svga_unsaved_bitmap(),
+    this.devices.vga.vga_memory_size / RAM_EXTENT_SIZE
+  );
+};
+CPU.prototype.video_memory_mark_unsaved = function() {
+  this.video_memory_unsaved().fill(65535);
+};
+CPU.prototype.video_memory_save_changed = function(store) {
+  const unsaved = this.video_memory_unsaved();
+  const memory = this.devices.vga.svga_memory;
+  for (let chunk = 0; chunk < unsaved.length; chunk++) {
+    if (unsaved[chunk]) {
+      unsaved[chunk] = 0;
+      store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE));
+    }
+  }
+};
+CPU.prototype.video_memory_restore = function(load) {
+  const unsaved = this.video_memory_unsaved();
+  const memory = this.devices.vga.svga_memory;
+  for (let chunk = 0; chunk < unsaved.length; chunk++) {
+    const into = memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE);
+    if (!load(chunk, into)) {
+      into.fill(0);
+    }
+    unsaved[chunk] = 0;
+  }
+  this.svga_mark_dirty();
+};
+CPU.prototype.ram_get_stats = function() {
+  const stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 9);
+  return {
+    pool_extents: stats[0],
+    free_extents: stats[1],
+    dirty_extents: stats[2],
+    loads: stats[3],
+    zero_fills: stats[4],
+    evictions: stats[5],
+    evictions_written: stats[6],
+    restarts: stats[7],
+    tlb_flushes: stats[8]
+  };
 };
 CPU.prototype.clear_opstats = function() {
-  new Uint8Array(this.wasm_memory.buffer, 32768, 131072).fill(0);
+  this.wm.exports["clear_opstats"]();
   this.wm.exports["profiler_init"]();
 };
 CPU.prototype.create_jit_imports = function() {
@@ -19065,12 +16796,12 @@ CPU.prototype.wasm_patch = function() {
   this.handle_irqs = get_import("handle_irqs");
   this.main_loop = get_import("main_loop");
   this.set_jit_config = get_import("set_jit_config");
-  this.read8 = get_import("read8");
-  this.read16 = get_import("read16");
-  this.read32s = get_import("read32s");
-  this.write8 = get_import("write8");
-  this.write16 = get_import("write16");
-  this.write32 = get_import("write32");
+  this.read8 = get_import("guest_read8");
+  this.read16 = get_import("guest_read16");
+  this.read32s = get_import("guest_read32s");
+  this.write8 = get_import("guest_write8");
+  this.write16 = get_import("guest_write16");
+  this.write32 = get_import("guest_write32");
   this.in_mapped_range = get_import("in_mapped_range");
   this.fpu_load_tag_word = get_import("fpu_load_tag_word");
   this.fpu_load_status_word = get_import("fpu_load_status_word");
@@ -19087,21 +16818,32 @@ CPU.prototype.wasm_patch = function() {
   this.device_raise_irq = get_import("device_raise_irq");
   this.device_lower_irq = get_import("device_lower_irq");
   this.apic_timer = get_import("apic_timer");
+  this.smp_init = get_import("smp_init");
+  this.smp_state_addr = get_import("smp_state_addr");
+  this.smp_state_size = get_import("smp_state_size");
   if (false) {
     this.jit_force_generate_unsafe = get_optional_import("jit_force_generate_unsafe");
   }
   this.jit_clear_cache = get_import("jit_clear_cache_js");
   this.jit_dirty_cache = get_import("jit_dirty_cache");
   this.codegen_finalize_finished = get_import("codegen_finalize_finished");
+  this.jit_unit_description = get_import("jit_unit_description");
   this.allocate_memory = get_import("allocate_memory");
-  this.zero_memory = get_import("zero_memory");
   this.is_memory_zeroed = get_import("is_memory_zeroed");
+  this.ram_init = get_import("ram_init");
+  this.ram_host = get_import("ram_host");
+  this.ram_restore = get_import("ram_restore");
+  this.ram_stored_bitmap = get_import("ram_stored_bitmap");
+  this.ram_take_dirty = get_import("ram_take_dirty");
+  this.ram_dirty_list = get_import("ram_dirty_list");
+  this.ram_stats = get_import("ram_stats");
   this.svga_allocate_memory = get_import("svga_allocate_memory");
   this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");
   this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer");
   this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp");
   this.svga_palette_get_ptr = get_import("svga_palette_get_ptr");
   this.svga_mark_dirty = get_import("svga_mark_dirty");
+  this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap");
   this.get_pic_addr_master = get_import("get_pic_addr_master");
   this.get_pic_addr_slave = get_import("get_pic_addr_slave");
   this.get_apic_addr = get_import("get_apic_addr");
@@ -19111,18 +16853,6 @@ CPU.prototype.wasm_patch = function() {
   this.zstd_free_ctx = get_import("zstd_free_ctx");
   this.zstd_read = get_import("zstd_read");
   this.zstd_read_free = get_import("zstd_read_free");
-  this.pool_lookup = get_optional_import("pool_lookup");
-  this.smp_init = get_optional_import("smp_init");
-  this.smp_cpu_loop = get_optional_import("smp_cpu_loop");
-  this.smp_is_enabled = get_optional_import("smp_is_enabled");
-  this.smp_cpu_count = get_optional_import("smp_cpu_count");
-  this.smp_start_ap = get_optional_import("smp_start_ap");
-  this.apic_mmio_read = get_optional_import("apic_mmio_read");
-  this.apic_mmio_write = get_optional_import("apic_mmio_write");
-  this.ioapic_mmio_read = get_optional_import("ioapic_mmio_read");
-  this.ioapic_mmio_write = get_optional_import("ioapic_mmio_write");
-  this.ioapic_set_irq = get_optional_import("ioapic_set_irq");
-  this.set_current_cpu_id = get_optional_import("set_current_cpu_id");
 };
 CPU.prototype.jit_force_generate = function(addr) {
   if (!this.jit_force_generate_unsafe) {
@@ -19143,7 +16873,7 @@ CPU.prototype.jit_clear_all_funcs = function() {
 };
 CPU.prototype.get_state = function() {
   var state = [];
-  state[0] = this.memory_size[0];
+  state[0] = this.guest_memory_size;
   state[1] = new Uint8Array([...this.segment_is_null, ...this.segment_access_bytes]);
   state[2] = this.segment_offsets;
   state[3] = this.segment_limits;
@@ -19152,7 +16882,6 @@ CPU.prototype.get_state = function() {
   state[6] = this.idtr_size[0];
   state[7] = this.gdtr_offset[0];
   state[8] = this.gdtr_size[0];
-  state[9] = this.page_fault[0];
   state[10] = this.cr;
   state[11] = this.cpl[0];
   state[13] = this.is_32[0];
@@ -19212,9 +16941,11 @@ CPU.prototype.get_state = function() {
   state[73] = this.fpu_dp[0];
   state[74] = this.fpu_dp_selector[0];
   state[75] = this.fpu_opcode[0];
-  const { packed_memory, bitmap } = this.pack_memory();
-  state[77] = packed_memory;
-  state[78] = new Uint8Array(bitmap.get_buffer());
+  if (!this.ram_store) {
+    const { packed_memory, bitmap } = this.pack_memory();
+    state[77] = packed_memory;
+    state[78] = new Uint8Array(bitmap.get_buffer());
+  }
   state[79] = this.devices.uart1;
   state[80] = this.devices.uart2;
   state[81] = this.devices.uart3;
@@ -19224,7 +16955,15 @@ CPU.prototype.get_state = function() {
   state[86] = this.last_result;
   state[87] = this.fpu_status_word;
   state[88] = this.mxcsr;
-  state[89] = this.devices.ahci;
+  state[89] = this.devices.vmware;
+  state[90] = this.devices.parallel0;
+  state[91] = this.devices.parallel1;
+  state[92] = this.efer;
+  state[93] = this.pat;
+  state[94] = this.devices.ahci;
+  if (this.cpu_count > 1) {
+    state[95] = this.get_state_smp();
+  }
   return state;
 };
 CPU.prototype.get_state_pic = function() {
@@ -19265,14 +17004,29 @@ CPU.prototype.get_state_apic = function() {
   const APIC_STRUCT_SIZE = 4 * 46;
   return new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr(), APIC_STRUCT_SIZE);
 };
+CPU.prototype.get_state_smp = function() {
+  const APIC_STRUCT_SIZE = 4 * 46;
+  return [
+    new Uint8Array(this.wasm_memory.buffer, this.smp_state_addr(), this.smp_state_size()),
+    new Uint8Array(
+      this.wasm_memory.buffer,
+      this.get_apic_addr() + APIC_STRUCT_SIZE,
+      (this.cpu_count - 1) * APIC_STRUCT_SIZE
+    )
+  ];
+};
+CPU.prototype.set_state_smp = function(state) {
+  const APIC_STRUCT_SIZE = 4 * 46;
+  new Uint8Array(this.wasm_memory.buffer, this.smp_state_addr(), this.smp_state_size()).set(state[0]);
+  new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr() + APIC_STRUCT_SIZE, state[1].length).set(state[1]);
+};
 CPU.prototype.get_state_ioapic = function() {
   const IOAPIC_STRUCT_SIZE = 4 * 52;
   return new Uint8Array(this.wasm_memory.buffer, this.get_ioapic_addr(), IOAPIC_STRUCT_SIZE);
 };
 CPU.prototype.set_state = function(state) {
-  this.memory_size[0] = state[0];
-  if (this.mem8.length !== this.memory_size[0]) {
-    console.warn("Note: Memory size mismatch. we=" + this.mem8.length + " state=" + this.memory_size[0]);
+  if (this.guest_memory_size !== state[0]) {
+    throw new Error("Memory size mismatch. we=" + this.guest_memory_size + " state=" + state[0]);
   }
   if (state[1].length === 8) {
     this.segment_is_null.set(state[1]);
@@ -19291,7 +17045,6 @@ CPU.prototype.set_state = function(state) {
   this.idtr_size[0] = state[6];
   this.gdtr_offset[0] = state[7];
   this.gdtr_size[0] = state[8];
-  this.page_fault[0] = state[9];
   this.cr.set(state[10]);
   this.cpl[0] = state[11];
   this.is_32[0] = state[13];
@@ -19313,6 +17066,9 @@ CPU.prototype.set_state = function(state) {
   this.sreg.set(state[40]);
   this.dreg.set(state[41]);
   state[42] && this.reg_pdpte.set(state[42]);
+  this.pat.set(state[93] || [459782, 459782]);
+  this.efer.fill(0);
+  state[92] && this.efer.set(state[92]);
   this.set_tsc(state[43][0], state[43][1]);
   this.devices.virtio_9p && this.devices.virtio_9p.set_state(state[45]);
   state[46] && this.set_state_apic(state[46]);
@@ -19347,7 +17103,11 @@ CPU.prototype.set_state = function(state) {
   this.devices.virtio_console && this.devices.virtio_console.set_state(state[82]);
   this.devices.virtio_net && this.devices.virtio_net.set_state(state[83]);
   this.devices.virtio_balloon && this.devices.virtio_balloon.set_state(state[84]);
-  this.devices.ahci && this.devices.ahci.set_state(state[89]);
+  this.devices.vmware && state[89] && this.devices.vmware.set_state(state[89]);
+  this.devices.parallel0 && state[90] && this.devices.parallel0.set_state(state[90]);
+  this.devices.parallel1 && state[91] && this.devices.parallel1.set_state(state[91]);
+  this.devices.ahci && state[94] && this.devices.ahci.set_state(state[94]);
+  state[95] && this.set_state_smp(state[95]);
   this.fw_value = state[62];
   state[63] && this.set_state_ioapic(state[63]);
   this.tss_size_32[0] = state[64];
@@ -19364,9 +17124,11 @@ CPU.prototype.set_state = function(state) {
   if (state[86] !== void 0) this.last_result = state[86];
   if (state[87] !== void 0) this.fpu_status_word = state[87];
   if (state[88] !== void 0) this.mxcsr = state[88];
-  const bitmap = new Bitmap(state[78].buffer);
-  const packed_memory = state[77];
-  this.unpack_memory(bitmap, packed_memory);
+  if (!this.ram_store) {
+    const bitmap = new Bitmap(state[78].buffer);
+    const packed_memory = state[77];
+    this.unpack_memory(bitmap, packed_memory);
+  }
   this.update_state_flags();
   this.full_clear_tlb();
   this.jit_clear_cache();
@@ -19403,7 +17165,7 @@ CPU.prototype.set_state_pic = function(state) {
 };
 CPU.prototype.set_state_apic = function(state) {
   const APIC_STRUCT_SIZE = 4 * 46;
-  const IOAPIC_CONFIG_MASKED2 = 1 << 16;
+  const IOAPIC_CONFIG_MASKED = 1 << 16;
   if (state instanceof Array) {
     const apic = new Int32Array(this.wasm_memory.buffer, this.get_apic_addr(), APIC_STRUCT_SIZE >> 2);
     apic[0] = state[0];
@@ -19427,7 +17189,7 @@ CPU.prototype.set_state_apic = function(state) {
     apic[42] = state[19];
     apic[43] = state[20];
     apic[44] = state[21];
-    apic[45] = state[22] || IOAPIC_CONFIG_MASKED2;
+    apic[45] = state[22] || IOAPIC_CONFIG_MASKED;
   } else {
     const apic = new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr(), APIC_STRUCT_SIZE);
     dbg_assert(state instanceof Uint8Array);
@@ -19475,6 +17237,7 @@ CPU.prototype.pack_memory = function() {
   return { bitmap, packed_memory };
 };
 CPU.prototype.unpack_memory = function(bitmap, packed_memory) {
+  this.mem8.fill(0);
   const page_count = this.memory_size[0] >> 12;
   let packed_page = 0;
   for (let page = 0; page < page_count; page++) {
@@ -19488,6 +17251,7 @@ CPU.prototype.unpack_memory = function(bitmap, packed_memory) {
 };
 CPU.prototype.reboot_internal = function() {
   this.reset_cpu();
+  this.smp_init(this.cpu_count);
   this.fw_value = [];
   if (this.devices.virtio_9p) {
     this.devices.virtio_9p.reset();
@@ -19506,94 +17270,54 @@ CPU.prototype.reboot_internal = function() {
 CPU.prototype.reset_memory = function() {
   this.mem8.fill(0);
 };
-CPU.prototype.create_memory = function(size, minimum_size) {
+CPU.prototype.create_memory = function(size, minimum_size, pool_size) {
+  const round_up = (n) => Math.ceil(n / MMAP_BLOCK_SIZE) * MMAP_BLOCK_SIZE;
   if (size < minimum_size) {
     size = minimum_size;
     dbg_log("Rounding memory size up to " + size, LOG_CPU);
-  } else if ((size | 0) < 0) {
-    size = Math.pow(2, 31) - MMAP_BLOCK_SIZE;
+  } else if (size > RAM_SIZE_MAX) {
+    size = RAM_SIZE_MAX;
     dbg_log("Rounding memory size down to " + size, LOG_CPU);
   }
-  size = (size - 1 | MMAP_BLOCK_SIZE - 1) + 1 | 0;
-  dbg_assert((size | 0) > 0);
-  dbg_assert((size & MMAP_BLOCK_SIZE - 1) === 0);
+  size = round_up(size);
+  pool_size = Math.min(size, round_up(pool_size || size));
+  if (pool_size < size && !this.ram_store) {
+    throw new Error("A memory pool smaller than the memory needs a RAM store");
+  }
+  if (pool_size >= 2147483648) {
+    throw new Error("Memory of 2 GB or more needs a smaller memory pool");
+  }
   console.assert(this.memory_size[0] === 0, "Expected uninitialised memory");
-  this.memory_size[0] = size;
-  const memory_offset = this.allocate_memory(size);
-  this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, size);
-  this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, size >> 2);
+  this.guest_memory_size = size;
+  this.memory_size[0] = pool_size;
+  const memory_offset = this.allocate_memory(pool_size);
+  this.ram_init(size / RAM_EXTENT_SIZE, pool_size / RAM_EXTENT_SIZE);
+  this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size);
+  this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
 };
 CPU.prototype.init = function(settings, device_bus) {
+  this.ram_store = settings.ram_store;
+  this.jit_modules = settings.jit_modules;
   this.create_memory(
     settings.memory_size || 64 * 1024 * 1024,
-    settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024
+    settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024,
+    settings.memory_pool_size
   );
   if (settings.disable_jit) {
     this.set_jit_config(0, 1);
   }
   settings.cpuid_level && this.set_cpuid_level(settings.cpuid_level);
   this.acpi_enabled[0] = +settings.acpi;
-  this._logical_memory_size = settings.logical_memory_size || this.memory_size[0];
-  this.wasm_logical_memory_size[0] = this._logical_memory_size;
   this.reset_cpu();
-  if (this.smp_init) {
-    const cpu_count = settings.cpu_count | 0 || 1;
-    this.smp_init(cpu_count);
-    dbg_log("SMP initialised: " + cpu_count + " CPU(s)");
-  }
+  this.cpu_count = settings.cpu_count || 1;
+  this.smp_init(this.cpu_count);
   var io = new IO(this);
-  if (this.apic_mmio_read && this.apic_mmio_write) {
-    const apic_mmio_read = this.apic_mmio_read;
-    const apic_mmio_write = this.apic_mmio_write;
-    io.mmap_register(
-      4276092928,
-      131072,
-      // read8: byte reads from LAPIC — extract the relevant byte from the 32-bit reg
-      function(addr) {
-        return apic_mmio_read(addr & ~3) >>> 8 * (addr & 3) & 255;
-      },
-      // write8: not used for LAPIC (registers are 32-bit only), ignore
-      function(addr, value) {
-      },
-      // read32: direct 32-bit access
-      function(addr) {
-        return apic_mmio_read(addr) | 0;
-      },
-      // write32: direct 32-bit access
-      function(addr, value) {
-        apic_mmio_write(addr, value);
-      }
-    );
-    dbg_log("LAPIC MMIO registered at 0xFEE00000");
-  } else {
-    register_lapic_mmio(this, io);
-  }
-  if (this.ioapic_mmio_read && this.ioapic_mmio_write) {
-    const ioapic_mmio_read = this.ioapic_mmio_read;
-    const ioapic_mmio_write = this.ioapic_mmio_write;
-    io.mmap_register(
-      4273995776,
-      131072,
-      function(addr) {
-        return ioapic_mmio_read(addr & ~3) >>> 8 * (addr & 3) & 255;
-      },
-      function(addr, value) {
-      },
-      function(addr) {
-        return ioapic_mmio_read(addr) | 0;
-      },
-      function(addr, value) {
-        ioapic_mmio_write(addr, value);
-      }
-    );
-    dbg_log("I/O APIC MMIO registered at 0xFEC00000");
-  }
   this.io = io;
   this.bios.main = settings.bios;
   this.bios.vga = settings.vga_bios;
   this.load_bios();
   if (settings.bzimage) {
-    const option_rom = load_kernel(this.mem8, settings.bzimage, settings.initrd, settings.cmdline || "");
+    const option_rom = load_kernel(this, settings.bzimage, settings.initrd, settings.cmdline || "");
     if (option_rom) {
       this.option_roms.push(option_rom);
     }
@@ -19622,6 +17346,9 @@ CPU.prototype.init = function(settings, device_bus) {
     function i32(x) {
       return new Uint8Array(Int32Array.of(x).buffer);
     }
+    function i64(low, high) {
+      return new Uint8Array(Int32Array.of(low, high).buffer);
+    }
     function to_be16(x) {
       return x >> 8 | x << 8 & 65280;
     }
@@ -19634,11 +17361,13 @@ CPU.prototype.init = function(settings, device_bus) {
     } else if (value === FW_CFG_ID) {
       this.fw_value = i32(0);
     } else if (value === FW_CFG_RAM_SIZE) {
-      this.fw_value = i32(this._logical_memory_size || this.memory_size[0]);
+      this.fw_value = i64(this.guest_memory_size, 0);
     } else if (value === FW_CFG_NB_CPUS) {
-      this.fw_value = i32(1);
+      this.fw_value = i32(this.cpu_count);
     } else if (value === FW_CFG_MAX_CPUS) {
-      this.fw_value = i32(1);
+      this.fw_value = i32(this.cpu_count);
+    } else if (value === FW_CFG_BOOT_MENU) {
+      this.fw_value = i32(+settings.bootmenu);
     } else if (value === FW_CFG_NUMA) {
       this.fw_value = new Uint8Array(16);
     } else if (value === FW_CFG_FILE_DIR) {
@@ -19688,7 +17417,9 @@ CPU.prototype.init = function(settings, device_bus) {
     this.devices.dma = new DMA(this);
     this.devices.vga = new VGAScreen(this, device_bus, settings.screen, settings.vga_memory_size || 8 * 1024 * 1024);
     this.devices.ps2 = new PS2(this, device_bus);
+    this.devices.vmware = new VMwareMouse(this, device_bus);
     this.devices.uart0 = new UART(this, 1016, device_bus);
+    this.devices.parallel0 = new ParallelPort(this, 888, 7, 0, device_bus);
     if (settings.uart1) {
       this.devices.uart1 = new UART(this, 760, device_bus);
     }
@@ -19698,6 +17429,9 @@ CPU.prototype.init = function(settings, device_bus) {
     if (settings.uart3) {
       this.devices.uart3 = new UART(this, 744, device_bus);
     }
+    if (settings.parallel1) {
+      this.devices.parallel1 = new ParallelPort(this, 632, 5, 1, device_bus);
+    }
     this.devices.fdc = new FloppyController(this, settings.fda, settings.fdb);
     const ide_config = [[void 0, void 0], [void 0, void 0]];
     if (settings.hda) {
@@ -19706,11 +17440,10 @@ CPU.prototype.init = function(settings, device_bus) {
     }
     ide_config[1][0] = { is_cdrom: true, buffer: settings.cdrom };
     this.devices.ide = new IDEController(this, device_bus, ide_config);
+    if (settings.ahci_disks && settings.ahci_disks.length) {
+      this.devices.ahci = new AHCIController(this, settings.ahci_disks);
+    }
     this.devices.cdrom = this.devices.ide.secondary.master;
-    this.devices.ahci = new AHCIController(this, device_bus, {
-      ahci_disk_size: settings.ahci_disk_size || 0,
-      hda: settings.ahci_hda || null
-    });
     this.devices.pit = new PIT(this, device_bus);
     if (settings.net_device.type === "ne2k") {
       this.devices.net = new Ne2k(this, device_bus, settings.preserve_mac_from_state_image, settings.mac_address_translation);
@@ -19768,6 +17501,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
   const MULTIBOOT_BOOTLOADER_MAGIC = 732803074;
   const MULTIBOOT_SEARCH_BYTES = 8192;
   const MULTIBOOT_INFO_STRUCT_LEN = 116;
+  const MULTIBOOT_INFO_MEMORY = 1;
   const MULTIBOOT_INFO_CMDLINE = 4;
   const MULTIBOOT_INFO_MODS = 8;
   const MULTIBOOT_INFO_MEM_MAP = 64;
@@ -19799,7 +17533,12 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
     }, function() {
       const multiboot_info_addr = 31744;
       let multiboot_data = multiboot_info_addr + MULTIBOOT_INFO_STRUCT_LEN;
-      let info = 0;
+      let info = MULTIBOOT_INFO_MEMORY;
+      if (cpu.devices.acpi && !cpu.devices.acpi.dsdt_patched) {
+        cpu.devices.acpi.dsdt_patched = cpu.devices.acpi.patch_dsdt_s5();
+      }
+      cpu.write32(multiboot_info_addr + 4, 640);
+      cpu.write32(multiboot_info_addr + 8, cpu.guest_memory_size - 1048576 >>> 10);
       if (cmdline) {
         info |= MULTIBOOT_INFO_CMDLINE;
         cpu.write32(multiboot_info_addr + 16, multiboot_data);
@@ -19809,27 +17548,15 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
         cpu.write_blob(cmdline_utf8, multiboot_data);
         multiboot_data += cmdline_utf8.length;
       }
-      {
-        const reported_mem = cpu._logical_memory_size || cpu.memory_size[0];
-        info |= 1;
-        cpu.write32(multiboot_info_addr + 4, 640);
-        cpu.write32(
-          multiboot_info_addr + 8,
-          Math.max(0, reported_mem - 1024 * 1024) >> 10
-        );
-      }
       if (flags & MULTIBOOT_HEADER_MEMORY_INFO) {
         info |= MULTIBOOT_INFO_MEM_MAP;
         let multiboot_mmap_count = 0;
         cpu.write32(multiboot_info_addr + 44, 0);
         cpu.write32(multiboot_info_addr + 48, multiboot_data);
-        const reported_size = cpu._logical_memory_size || cpu.memory_size[0];
         let start = 0;
         let was_memory = false;
         for (let addr = 0; addr < MMAP_MAX; addr += MMAP_BLOCK_SIZE) {
-          const has_handler = cpu.memory_map_read8[addr >>> MMAP_BLOCK_BITS] !== void 0;
-          const is_ram = addr < reported_size && (!has_handler || addr >= cpu.memory_size[0]);
-          if (was_memory && !is_ram) {
+          if (was_memory && cpu.memory_map_read8[addr >>> MMAP_BLOCK_BITS] !== void 0) {
             cpu.write32(multiboot_data, 20);
             cpu.write32(multiboot_data + 4, start);
             cpu.write32(multiboot_data + 8, 0);
@@ -19839,21 +17566,12 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
             multiboot_data += 24;
             multiboot_mmap_count += 24;
             was_memory = false;
-          } else if (!was_memory && is_ram) {
+          } else if (!was_memory && cpu.memory_map_read8[addr >>> MMAP_BLOCK_BITS] === void 0) {
             start = addr;
             was_memory = true;
           }
         }
-        if (was_memory) {
-          cpu.write32(multiboot_data, 20);
-          cpu.write32(multiboot_data + 4, start);
-          cpu.write32(multiboot_data + 8, 0);
-          cpu.write32(multiboot_data + 12, reported_size - start);
-          cpu.write32(multiboot_data + 16, 0);
-          cpu.write32(multiboot_data + 20, 1);
-          multiboot_data += 24;
-          multiboot_mmap_count += 24;
-        }
+        dbg_assert(!was_memory, "top of 4GB shouldn't have memory");
         cpu.write32(multiboot_info_addr + 44, multiboot_mmap_count);
       }
       let entrypoint = 0;
@@ -19886,7 +17604,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
           if (program.type === 0) {
           } else if (program.type === 1) {
             dbg_assert(program.filesz <= program.memsz);
-            if (program.paddr + program.memsz < cpu.memory_size[0]) {
+            if (program.paddr + program.memsz < cpu.guest_memory_size) {
               if (program.filesz) {
                 const blob = new Uint8Array(buffer, program.offset, program.filesz);
                 cpu.write_blob(blob, program.paddr);
@@ -19931,7 +17649,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
         cpu.write32(multiboot_data + 8, 0);
         cpu.write32(multiboot_data + 12, 0);
         multiboot_data += 16;
-        dbg_assert(ramdisk_top < cpu.memory_size[0]);
+        dbg_assert(ramdisk_top < cpu.guest_memory_size);
         cpu.write_blob(new Uint8Array(initrd), ramdisk_address);
       }
       cpu.write32(multiboot_info_addr, info);
@@ -19945,7 +17663,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
         cpu.segment_is_null[i2] = 0;
         cpu.segment_offsets[i2] = 0;
         cpu.segment_limits[i2] = 4294967295;
-        cpu.sreg[i2] = 45058;
+        cpu.sreg[i2] = i2 === REG_CS ? 8 : 16;
       }
       cpu.instruction_pointer[0] = cpu.get_seg_cs() + entrypoint | 0;
       cpu.update_state_flags();
@@ -20009,10 +17727,9 @@ CPU.prototype.fill_cmos = function(rtc, settings) {
   rtc.cmos_write(CMOS_BIOS_BOOTFLAG2, boot_order & 255);
   rtc.cmos_write(CMOS_MEM_BASE_LOW, 640 & 255);
   rtc.cmos_write(CMOS_MEM_BASE_HIGH, 640 >> 8);
-  var reported_mem = this._logical_memory_size || this.memory_size[0];
   var memory_above_1m = 0;
-  if (reported_mem >= 1024 * 1024) {
-    memory_above_1m = reported_mem - 1024 * 1024 >> 10;
+  if (this.guest_memory_size >= 1024 * 1024) {
+    memory_above_1m = this.guest_memory_size - 1024 * 1024 >>> 10;
     memory_above_1m = Math.min(memory_above_1m, 65535);
   }
   rtc.cmos_write(CMOS_MEM_OLD_EXT_LOW, memory_above_1m & 255);
@@ -20020,8 +17737,8 @@ CPU.prototype.fill_cmos = function(rtc, settings) {
   rtc.cmos_write(CMOS_MEM_EXTMEM_LOW, memory_above_1m & 255);
   rtc.cmos_write(CMOS_MEM_EXTMEM_HIGH, memory_above_1m >> 8 & 255);
   var memory_above_16m = 0;
-  if (reported_mem >= 16 * 1024 * 1024) {
-    memory_above_16m = reported_mem - 16 * 1024 * 1024 >> 16;
+  if (this.guest_memory_size >= 16 * 1024 * 1024) {
+    memory_above_16m = this.guest_memory_size - 16 * 1024 * 1024 >>> 16;
     memory_above_16m = Math.min(memory_above_16m, 65535);
   }
   rtc.cmos_write(CMOS_MEM_EXTMEM2_LOW, memory_above_16m & 255);
@@ -20030,7 +17747,7 @@ CPU.prototype.fill_cmos = function(rtc, settings) {
   rtc.cmos_write(CMOS_MEM_HIGHMEM_MID, 0);
   rtc.cmos_write(CMOS_MEM_HIGHMEM_HIGH, 0);
   rtc.cmos_write(CMOS_EQUIPMENT_INFO, 47);
-  rtc.cmos_write(CMOS_BIOS_SMP_COUNT, 0);
+  rtc.cmos_write(CMOS_BIOS_SMP_COUNT, this.cpu_count - 1);
   if (settings.fastboot) rtc.cmos_write(63, 1);
 };
 CPU.prototype.load_bios = function() {
@@ -20106,17 +17823,16 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
       this.test_hook_did_generate_wasm(code);
     }
   }
-  const SYNC_COMPILATION = false;
-  if (SYNC_COMPILATION) {
-    const module2 = new WebAssembly.Module(code);
-    const result2 = new WebAssembly.Instance(module2, { "e": this.jit_imports });
-    const f = result2.exports["f"];
-    this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f);
-    this.codegen_finalize_finished(wasm_table_index, start, state_flags);
-    if (this.test_hook_did_finalize_wasm) {
-      this.test_hook_did_finalize_wasm(code);
+  if (this.jit_modules) {
+    const unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 3);
+    const entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 12, unit[2]);
+    const module2 = this.jit_modules.find(code, unit[0], unit[1], entry_points);
+    if (!module2) {
+      return FINALIZE_UNAVAILABLE;
     }
-    return;
+    const f = new WebAssembly.Instance(module2, { "e": this.jit_imports }).exports["f"];
+    this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f);
+    return FINALIZE_DONE;
   }
   const result = WebAssembly.instantiate(code, { "e": this.jit_imports }).then((result2) => {
     const f = result2.instance.exports["f"];
@@ -20125,12 +17841,15 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
     if (this.test_hook_did_finalize_wasm) {
       this.test_hook_did_finalize_wasm(code);
     }
-  }).catch((err) => {
-    if (false) {
-      console.log(err);
-      debugger;
-    }
   });
+  if (false) {
+    result.catch((e) => {
+      console.log(e);
+      debugger;
+      throw e;
+    });
+  }
+  return FINALIZE_PENDING;
 };
 CPU.prototype.log_uncompiled_code = function(start, end) {
   if (true) {
@@ -20182,14 +17901,6 @@ CPU.prototype.run_hardware_timers = function(acpi_enabled, now) {
   if (acpi_enabled) {
     acpi_time = this.devices.acpi.timer(now);
     apic_time = this.apic_timer(now);
-  }
-  if (this.smp_cpu_loop && this.smp_cpu_count && this.smp_is_enabled && this.smp_is_enabled()) {
-    const cpu_count = this.smp_cpu_count();
-    for (let cpu_id = 1; cpu_id < cpu_count; cpu_id++) {
-      if (this.set_current_cpu_id) this.set_current_cpu_id(cpu_id);
-      this.smp_cpu_loop(cpu_id);
-    }
-    if (this.set_current_cpu_id) this.set_current_cpu_id(0);
   }
   return Math.min(pit_time, rtc_time, acpi_time, apic_time);
 };
@@ -20352,8 +18063,9 @@ CPU.prototype.dump_page_structures = function() {
   var pae = !!(this.cr[4] & CR4_PAE);
   if (pae) {
     dbg_log("PAE enabled");
+    var pdpt_addr = (this.cr[3] & ~31) >>> 0;
     for (var i = 0; i < 4; i++) {
-      var addr = this.cr[3] + 8 * i;
+      var addr = pdpt_addr + 8 * i;
       var dword = this.read32s(addr);
       if (dword & 1) {
         this.dump_page_directory(dword & 4294963200, true, i << 30);
@@ -20361,7 +18073,7 @@ CPU.prototype.dump_page_structures = function() {
     }
   } else {
     dbg_log("PAE disabled");
-    this.dump_page_directory(this.cr[3], false, 0);
+    this.dump_page_directory((this.cr[3] & 4294963200) >>> 0, false, 0);
   }
 };
 CPU.prototype.dump_page_directory = function(pd_addr, pae, start) {
@@ -20801,8 +18513,7 @@ v86.prototype.destroy = function() {
   this.unregister_yield();
 };
 v86.prototype.restart = function() {
-  this.cpu.reset_cpu();
-  this.cpu.load_bios();
+  this.cpu.reboot_internal();
 };
 v86.prototype.init = function(settings) {
   this.cpu.init(settings, this.bus);
@@ -20958,6 +18669,7 @@ function print_misc_stats(cpu) {
     "SAFE_WRITE_SLOW_IN_MAPPED_RANGE",
     "SAFE_WRITE_SLOW_READ_ONLY",
     "SAFE_WRITE_SLOW_HAS_CODE",
+    "SAFE_WRITE_APIC_BAIL_INVALIDATE_ENTRY",
     "SAFE_READ_WRITE_FAST",
     "SAFE_READ_WRITE_SLOW_PAGE_CROSSED",
     "SAFE_READ_WRITE_SLOW_NOT_VALID",
@@ -21377,6 +19089,7 @@ function SpeakerWorkletDAC(bus, audio_context, mixer) {
   this.audio_context = audio_context;
   this.enabled = false;
   this.sampling_rate = 48e3;
+  this.sent_count = 0;
   function worklet() {
     const RENDER_QUANTUM = 128;
     const MINIMUM_BUFFER_SIZE = 2 * RENDER_QUANTUM;
@@ -21399,6 +19112,7 @@ function SpeakerWorkletDAC(bus, audio_context, mixer) {
       self2.queue_length = 0;
       self2.queue_size = self2.queue_data.length;
       self2.queued_samples = 0;
+      self2.received_count = 0;
       self2.source_buffer_previous = EMPTY_BUFFER;
       self2.source_buffer_current = EMPTY_BUFFER;
       self2.source_samples_per_destination = 1;
@@ -21503,12 +19217,14 @@ function SpeakerWorkletDAC(bus, audio_context, mixer) {
       if (this.queued_samples / this.source_samples_per_destination < QUEUE_RESERVE) {
         this.port.postMessage(
           {
-            type: "pump"
+            type: "pump",
+            value: this.received_count
           }
         );
       }
     };
     DACProcessor.prototype.queue_push = function(item) {
+      this.received_count++;
       if (this.queue_length < this.queue_size) {
         this.queue_data[this.queue_end] = item;
         this.queue_end = this.queue_end + 1 & this.queue_size - 1;
@@ -21573,7 +19289,7 @@ function SpeakerWorkletDAC(bus, audio_context, mixer) {
     this.node_processor.port.onmessage = (event) => {
       switch (event.data.type) {
         case "pump":
-          this.pump();
+          this.pump(event.data.value);
           break;
         case "debug-log":
           dbg_log("SpeakerWorkletDAC - Worklet: " + event.data.value);
@@ -21624,9 +19340,13 @@ SpeakerWorkletDAC.prototype.queue = function(data) {
     },
     [data[0].buffer, data[1].buffer]
   );
+  this.sent_count++;
 };
-SpeakerWorkletDAC.prototype.pump = function() {
+SpeakerWorkletDAC.prototype.pump = function(received_count) {
   if (!this.enabled) {
+    return;
+  }
+  if (received_count !== this.sent_count) {
     return;
   }
   this.bus.send("dac-request-data");
@@ -21870,6 +19590,24 @@ NetworkAdapter.prototype.change_proxy = function(url) {
 };
 
 // src/browser/fake_network.js
+var fake_network_exports = {};
+__export(fake_network_exports, {
+  TCPConnection: () => TCPConnection,
+  TCP_STATE_CLOSED: () => TCP_STATE_CLOSED,
+  TCP_STATE_CLOSE_WAIT: () => TCP_STATE_CLOSE_WAIT,
+  TCP_STATE_CLOSING: () => TCP_STATE_CLOSING,
+  TCP_STATE_ESTABLISHED: () => TCP_STATE_ESTABLISHED,
+  TCP_STATE_FIN_WAIT_1: () => TCP_STATE_FIN_WAIT_1,
+  TCP_STATE_FIN_WAIT_2: () => TCP_STATE_FIN_WAIT_2,
+  TCP_STATE_LAST_ACK: () => TCP_STATE_LAST_ACK,
+  TCP_STATE_SYN_PROBE: () => TCP_STATE_SYN_PROBE,
+  TCP_STATE_SYN_RECEIVED: () => TCP_STATE_SYN_RECEIVED,
+  TCP_STATE_SYN_SENT: () => TCP_STATE_SYN_SENT,
+  create_eth_encoder_buf: () => create_eth_encoder_buf,
+  fake_tcp_connect: () => fake_tcp_connect,
+  fake_tcp_probe: () => fake_tcp_probe,
+  handle_fake_networking: () => handle_fake_networking
+});
 var ETHERTYPE_IPV4 = 2048;
 var ETHERTYPE_ARP = 2054;
 var ETHERTYPE_IPV6 = 34525;
@@ -22049,12 +19787,12 @@ function handle_fake_tcp(packet, adapter) {
     conn.state = TCP_STATE_SYN_RECEIVED;
     conn.tuple = tuple;
     conn.last = packet;
-    conn.hsrc = packet.eth.dest;
-    conn.psrc = packet.ipv4.dest;
+    conn.hsrc = new Uint8Array(packet.eth.dest);
+    conn.psrc = new Uint8Array(packet.ipv4.dest);
     conn.sport = packet.tcp.dport;
-    conn.hdest = packet.eth.src;
+    conn.hdest = new Uint8Array(packet.eth.src);
     conn.dport = packet.tcp.sport;
-    conn.pdest = packet.ipv4.src;
+    conn.pdest = new Uint8Array(packet.ipv4.src);
     adapter.bus.pair.send("tcp-connection", conn);
     if (adapter.on_tcp_connection) {
       adapter.on_tcp_connection(conn, packet);
@@ -23045,6 +20783,16 @@ function handle_udp_echo(packet, adapter) {
 }
 
 // src/browser/fetch_network.js
+var CR = 13;
+var LF = 10;
+function find_crlfcrlf(haystack) {
+  for (let i = 0; i + 3 < haystack.length; i++) {
+    if (haystack[i] === CR && haystack[i + 1] === LF && haystack[i + 2] === CR && haystack[i + 3] === LF) {
+      return i;
+    }
+  }
+  return -1;
+}
 function FetchNetworkAdapter(bus, config) {
   config = config || {};
   this.bus = bus;
@@ -23091,100 +20839,136 @@ FetchNetworkAdapter.prototype.tcp_probe = function(port) {
   return fake_tcp_probe(port, this);
 };
 async function on_data_http(data) {
-  this.read = this.read || "";
-  this.read += new TextDecoder().decode(data);
-  if (this.read && this.read.indexOf("\r\n\r\n") !== -1) {
-    let offset = this.read.indexOf("\r\n\r\n");
-    let headers = this.read.substring(0, offset).split(/\r\n/);
-    let data2 = this.read.substring(offset + 4);
-    this.read = "";
-    let first_line = headers[0].split(" ");
-    let target;
-    if (/^https?:/.test(first_line[1])) {
-      target = new URL(first_line[1]);
+  if (this.pendingBody) {
+    const chunk2 = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const combined = new Uint8Array(this.pendingBody.buf.length + chunk2.length);
+    combined.set(this.pendingBody.buf);
+    combined.set(chunk2, this.pendingBody.buf.length);
+    this.pendingBody.buf = combined;
+    if (this.pendingBody.buf.length >= this.pendingBody.cl) {
+      const body = this.pendingBody.buf;
+      const done = this.pendingBody.done;
+      this.pendingBody = null;
+      done(body);
+    }
+    return;
+  }
+  const chunk = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (this.rawBuffer) {
+    const combined = new Uint8Array(this.rawBuffer.length + chunk.length);
+    combined.set(this.rawBuffer);
+    combined.set(chunk, this.rawBuffer.length);
+    this.rawBuffer = combined;
+  } else {
+    this.rawBuffer = chunk;
+  }
+  const sep_index = find_crlfcrlf(this.rawBuffer);
+  if (sep_index === -1) return;
+  const header_bytes = this.rawBuffer.slice(0, sep_index);
+  const body_bytes = this.rawBuffer.slice(sep_index + 4);
+  this.rawBuffer = null;
+  const header_text = new TextDecoder().decode(header_bytes);
+  const header_lines = header_text.split(/\r\n/);
+  const first_line = header_lines[0].split(" ");
+  let target;
+  if (/^https?:/.test(first_line[1])) {
+    target = new URL(first_line[1]);
+  } else {
+    target = new URL("http://host" + first_line[1]);
+  }
+  if (typeof window !== "undefined" && target.protocol === "http:" && window.location.protocol === "https:") {
+    target.protocol = "https:";
+  }
+  const req_headers = new Headers();
+  for (let i = 1; i < header_lines.length; ++i) {
+    const header = this.net.parse_http_header(header_lines[i]);
+    if (!header) {
+      console.warn('The request contains an invalid header: "%s"', header_lines[i]);
+      this.net.respond_text_and_close(this, 400, "Bad Request", `Invalid header in request: ${header_lines[i]}`);
+      return;
+    }
+    if (header.key.toLowerCase() === "host") target.host = header.value;
+    else req_headers.append(header.key, header.value);
+  }
+  if (!this.net.cors_proxy && /^\d+\.external$/.test(target.hostname)) {
+    dbg_log("Request to localhost: " + target.href, LOG_FETCH);
+    const localport = parseInt(target.hostname.split(".")[0], 10);
+    if (!isNaN(localport) && localport > 0 && localport < 65536) {
+      target.protocol = "http:";
+      target.hostname = "localhost";
+      target.port = localport.toString(10);
     } else {
-      target = new URL("http://host" + first_line[1]);
+      console.warn('Unknown port for localhost: "%s"', target.href);
+      this.net.respond_text_and_close(this, 400, "Bad Request", `Unknown port for localhost: ${target.href}`);
+      return;
     }
-    if (typeof window !== "undefined" && target.protocol === "http:" && window.location.protocol === "https:") {
-      target.protocol = "https:";
+  }
+  dbg_log("HTTP Dispatch: " + target.href, LOG_FETCH);
+  this.name = target.href;
+  const opts = {
+    method: first_line[0],
+    headers: req_headers
+  };
+  const fetch_url = this.net.cors_proxy ? this.net.cors_proxy + encodeURIComponent(target.href) : target.href;
+  if (["put", "post"].indexOf(opts.method.toLowerCase()) !== -1) {
+    const content_length = parseInt(req_headers.get("content-length") || "0", 10);
+    if (content_length > 0 && body_bytes.length < content_length) {
+      this.pendingBody = {
+        buf: body_bytes,
+        cl: content_length,
+        done: (body) => {
+          opts.body = body;
+          dispatch_fetch(this, fetch_url, opts);
+        }
+      };
+      return;
     }
-    let req_headers = new Headers();
-    for (let i = 1; i < headers.length; ++i) {
-      const header = this.net.parse_http_header(headers[i]);
-      if (!header) {
-        console.warn('The request contains an invalid header: "%s"', headers[i]);
-        this.net.respond_text_and_close(this, 400, "Bad Request", `Invalid header in request: ${headers[i]}`);
-        return;
-      }
-      if (header.key.toLowerCase() === "host") target.host = header.value;
-      else req_headers.append(header.key, header.value);
+    opts.body = body_bytes;
+  }
+  dispatch_fetch(this, fetch_url, opts);
+}
+function dispatch_fetch(conn, fetch_url, opts) {
+  let response_started = false;
+  let handler = (resp) => {
+    let resp_headers = new Headers(resp.headers);
+    resp_headers.delete("content-encoding");
+    resp_headers.delete("keep-alive");
+    resp_headers.delete("content-length");
+    resp_headers.delete("transfer-encoding");
+    resp_headers.set("x-was-fetch-redirected", `${!!resp.redirected}`);
+    resp_headers.set("x-fetch-resp-url", resp.url);
+    resp_headers.set("connection", "close");
+    conn.write(conn.net.form_response_head(resp.status, resp.statusText, resp_headers));
+    response_started = true;
+    if (resp.body && resp.body.getReader) {
+      const resp_reader = resp.body.getReader();
+      const pump = ({ value, done }) => {
+        if (value) {
+          conn.write(value);
+        }
+        if (done) {
+          conn.close();
+        } else {
+          return resp_reader.read().then(pump);
+        }
+      };
+      resp_reader.read().then(pump);
+    } else {
+      resp.arrayBuffer().then((buffer) => {
+        conn.write(new Uint8Array(buffer));
+        conn.close();
+      });
     }
-    if (!this.net.cors_proxy && /^\d+\.external$/.test(target.hostname)) {
-      dbg_log("Request to localhost: " + target.href, LOG_FETCH);
-      const localport = parseInt(target.hostname.split(".")[0], 10);
-      if (!isNaN(localport) && localport > 0 && localport < 65536) {
-        target.protocol = "http:";
-        target.hostname = "localhost";
-        target.port = localport.toString(10);
-      } else {
-        console.warn('Unknown port for localhost: "%s"', target.href);
-        this.net.respond_text_and_close(this, 400, "Bad Request", `Unknown port for localhost: ${target.href}`);
-        return;
-      }
-    }
-    dbg_log("HTTP Dispatch: " + target.href, LOG_FETCH);
-    this.name = target.href;
-    let opts = {
-      method: first_line[0],
-      headers: req_headers
-    };
-    if (["put", "post"].indexOf(opts.method.toLowerCase()) !== -1) {
-      opts.body = data2;
-    }
-    const fetch_url = this.net.cors_proxy ? this.net.cors_proxy + encodeURIComponent(target.href) : target.href;
-    const encoder = new TextEncoder();
-    let response_started = false;
-    let handler = (resp) => {
-      let resp_headers = new Headers(resp.headers);
-      resp_headers.delete("content-encoding");
-      resp_headers.delete("keep-alive");
-      resp_headers.delete("content-length");
-      resp_headers.delete("transfer-encoding");
-      resp_headers.set("x-was-fetch-redirected", `${!!resp.redirected}`);
-      resp_headers.set("x-fetch-resp-url", resp.url);
-      resp_headers.set("connection", "close");
-      this.write(this.net.form_response_head(resp.status, resp.statusText, resp_headers));
-      response_started = true;
-      if (resp.body && resp.body.getReader) {
-        const resp_reader = resp.body.getReader();
-        const pump = ({ value, done }) => {
-          if (value) {
-            this.write(value);
-          }
-          if (done) {
-            this.close();
-          } else {
-            return resp_reader.read().then(pump);
-          }
-        };
-        resp_reader.read().then(pump);
-      } else {
-        resp.arrayBuffer().then((buffer) => {
-          this.write(new Uint8Array(buffer));
-          this.close();
-        });
-      }
-    };
-    this.net.fetch(fetch_url, opts).then(handler).catch((e) => {
-      console.warn("Fetch Failed: " + fetch_url + "\n" + e);
-      if (!response_started) {
-        this.net.respond_text_and_close(this, 502, "Fetch Error", `Fetch ${fetch_url} failed:
+  };
+  conn.net.fetch(fetch_url, opts).then(handler).catch((e) => {
+    console.warn("Fetch Failed: " + fetch_url + "\n" + e);
+    if (!response_started) {
+      conn.net.respond_text_and_close(conn, 502, "Fetch Error", `Fetch ${fetch_url} failed:
 
 ${e.stack || e.message}`);
-      }
-      this.close();
-    });
-  }
+    }
+    conn.close();
+  });
 }
 FetchNetworkAdapter.prototype.fetch = async function(url, options) {
   if (this.cors_proxy) url = this.cors_proxy + encodeURIComponent(url);
@@ -23998,9 +21782,15 @@ function MouseAdapter(bus, screen_container) {
   var left_down = false, right_down = false, middle_down = false, last_x = 0, last_y = 0, mouse = this;
   this.enabled = false;
   this.emu_enabled = true;
+  this.absolute_mouse = false;
   this.bus = bus;
   this.bus.register("mouse-enable", function(enabled) {
     this.enabled = enabled;
+    this.update_cursor();
+  }, this);
+  this.bus.register("vmware-absolute-mouse", function(enabled) {
+    this.absolute_mouse = enabled;
+    this.update_cursor();
   }, this);
   this.is_running = false;
   this.bus.register("emulator-stopped", function() {
@@ -24009,6 +21799,12 @@ function MouseAdapter(bus, screen_container) {
   this.bus.register("emulator-started", function() {
     this.is_running = true;
   }, this);
+  this.update_cursor = function() {
+    if (screen_container) {
+      const hide = this.absolute_mouse && this.enabled && this.emu_enabled;
+      screen_container.style.cursor = hide ? "none" : "";
+    }
+  };
   this.destroy = function() {
     if (typeof window === "undefined") {
       return;
@@ -24020,6 +21816,8 @@ function MouseAdapter(bus, screen_container) {
     window.removeEventListener("mousedown", mousedown_handler, false);
     window.removeEventListener("mouseup", mouseup_handler, false);
     window.removeEventListener("wheel", mousewheel_handler, { passive: false });
+    window.removeEventListener("contextmenu", contextmenu_handler, false);
+    document.removeEventListener("pointerlockchange", pointerlockchange_handler, false);
   };
   this.init = function() {
     if (typeof window === "undefined") {
@@ -24033,8 +21831,18 @@ function MouseAdapter(bus, screen_container) {
     window.addEventListener("mousedown", mousedown_handler, false);
     window.addEventListener("mouseup", mouseup_handler, false);
     window.addEventListener("wheel", mousewheel_handler, { passive: false });
+    window.addEventListener("contextmenu", contextmenu_handler, false);
+    document.addEventListener("pointerlockchange", pointerlockchange_handler, false);
   };
   this.init();
+  function pointerlockchange_handler() {
+    mouse.bus.send("mouse-pointer-lock", !!document.pointerLockElement);
+  }
+  function contextmenu_handler(e) {
+    if (may_handle(e)) {
+      e.preventDefault();
+    }
+  }
   function is_child(child, parent) {
     while (child.parentNode) {
       if (child === parent) {
@@ -24121,14 +21929,13 @@ function MouseAdapter(bus, screen_container) {
     delta_y *= SPEED_FACTOR;
     delta_y = -delta_y;
     mouse.bus.send("mouse-delta", [delta_x, delta_y]);
-    if (screen_container) {
-      const absolute_x = e.pageX - screen_container.offsetLeft;
-      const absolute_y = e.pageY - screen_container.offsetTop;
+    if (screen_container && !document.pointerLockElement) {
+      const rect = screen_container.getBoundingClientRect();
       mouse.bus.send("mouse-absolute", [
-        absolute_x,
-        absolute_y,
-        screen_container.offsetWidth,
-        screen_container.offsetHeight
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        rect.width,
+        rect.height
       ]);
     }
   }
@@ -24157,6 +21964,9 @@ function MouseAdapter(bus, screen_container) {
     }
     mouse.bus.send("mouse-click", [left_down, middle_down, right_down]);
     e.preventDefault();
+    if (down) {
+      window.focus();
+    }
   }
   function mousewheel_handler(e) {
     if (!may_handle(e)) {
@@ -24172,6 +21982,97 @@ function MouseAdapter(bus, screen_container) {
     mouse.bus.send("mouse-wheel", [delta_x, delta_y]);
     e.preventDefault();
   }
+}
+
+// src/browser/ansi_screen.js
+function ANSIScreenAdapter(options) {
+  const CHARACTER_INDEX = 0;
+  const BG_COLOR_INDEX = 1;
+  const FG_COLOR_INDEX = 2;
+  const TEXT_BUF_COMPONENT_SIZE = 3;
+  const ANSI_RESET = "\x1B[0m";
+  var graphic_image_data, cursor_row = 0, cursor_col = 0, graphical_mode_width = 0, graphical_mode_height = 0, is_graphical = false, text_mode_data, text_mode_width = 0, text_mode_height = 0, charmap = get_charmap(options?.encoding);
+  function hex_to_ansi_truecolor(color) {
+    const RED = (color & 16711680) >> 16, GREEN = (color & 65280) >> 8, BLUE = color & 255;
+    return `2;${RED};${GREEN};${BLUE}`;
+  }
+  this.put_char = function(row, col, chr, blinking, bg_color, fg_color) {
+    dbg_assert(row >= 0 && row < text_mode_height);
+    dbg_assert(col >= 0 && col < text_mode_width);
+    dbg_assert(chr >= 0 && chr < 256);
+    const p = TEXT_BUF_COMPONENT_SIZE * (row * text_mode_width + col);
+    text_mode_data[p + CHARACTER_INDEX] = chr;
+    text_mode_data[p + BG_COLOR_INDEX] = bg_color;
+    text_mode_data[p + FG_COLOR_INDEX] = fg_color;
+  };
+  this.destroy = function() {
+  };
+  this.pause = function() {
+  };
+  this.continue = function() {
+  };
+  this.set_mode = function(graphical) {
+    is_graphical = graphical;
+  };
+  this.set_font_bitmap = function(height, width_9px, width_dbl, copy_8th_col, bitmap, bitmap_changed) {
+  };
+  this.set_font_page = function(page_a, page_b) {
+  };
+  this.clear_screen = function() {
+  };
+  this.set_size_text = function(cols, rows) {
+    if (cols === text_mode_width && rows === text_mode_height) {
+      return;
+    }
+    text_mode_data = new Int32Array(cols * rows * TEXT_BUF_COMPONENT_SIZE);
+    text_mode_width = cols;
+    text_mode_height = rows;
+  };
+  this.set_size_graphical = function(width, height) {
+    graphical_mode_width = width;
+    graphical_mode_height = height;
+  };
+  this.set_scale = function(s_x, s_y) {
+  };
+  this.update_cursor_scanline = function(start, end, max) {
+  };
+  this.update_cursor = function(row, col) {
+    cursor_row = row;
+    cursor_col = col;
+  };
+  this.update_buffer = function(layers) {
+  };
+  this.get_text_screen = function() {
+    var screen = [];
+    for (var i = 0; i < text_mode_height; i++) {
+      screen.push(this.get_text_row(i));
+    }
+    return screen;
+  };
+  this.get_text_row = function(y) {
+    const begin = y * text_mode_width * TEXT_BUF_COMPONENT_SIZE + CHARACTER_INDEX;
+    const end = begin + text_mode_width * TEXT_BUF_COMPONENT_SIZE;
+    let previous_bg = null;
+    let previous_fg = null;
+    let row = "";
+    for (var i = begin; i < end; i += TEXT_BUF_COMPONENT_SIZE) {
+      const chr = charmap[text_mode_data[i]];
+      const bg_color = text_mode_data[i + BG_COLOR_INDEX];
+      const fg_color = text_mode_data[i + FG_COLOR_INDEX];
+      let ansi_code = "";
+      if (previous_bg !== bg_color) {
+        ansi_code += `\x1B[48;${hex_to_ansi_truecolor(bg_color)}m`;
+        previous_bg = bg_color;
+      }
+      if (previous_fg !== fg_color) {
+        ansi_code += `\x1B[38;${hex_to_ansi_truecolor(fg_color)}m`;
+        previous_fg = fg_color;
+      }
+      row += ansi_code + chr;
+    }
+    return row + ANSI_RESET;
+  };
+  this.set_size_text(80, 25);
 }
 
 // src/browser/serial.js
@@ -24385,6 +22286,617 @@ InBrowserNetworkAdapter.prototype.destroy = function() {
   }
 };
 
+// src/browser/modem.js
+var ASCII_BEL = 7;
+var ASCII_WS = 32;
+var ASCII_ZERO = 48;
+var AT_COMMANDS = {
+  "A": [],
+  // [V250] 6.3.5 Answer
+  "D": "custom",
+  // [V250] 6.3.1 Dial
+  "E": [0, 1, 1],
+  // [V250] 6.2.4 Command echo
+  "H": [0, 0, 0],
+  // [V250] 6.3.6 Hook control
+  "I": [3, 3],
+  // [V250] 6.1.3 Request identification information
+  "L": [0, 3, 1],
+  // [V250] 6.3.13 Monitor speaker loudness
+  "M": [0, 2, 1],
+  // [V250] 6.3.14 Monitor speaker mode
+  "O": [0, 0, 0],
+  // [V250] 6.3.7 Return to online data state
+  "P": [],
+  // [V250] 6.3.3 Select pulse dialling
+  "Q": [0, 1, 0],
+  // [V250] 6.2.5 Result code suppression
+  "S": [0, 5],
+  // [V250] see Modem.reset() below
+  "T": [],
+  // [V250] 6.3.2 Select tone dialling
+  "V": [0, 1, 0],
+  // [V250] 6.2.6 DCE response format
+  "X": [0, 4, 0],
+  // [V250] 6.2.7 Result code selection
+  "Z": [0, 0, 0],
+  // [V250] 6.1.1 Reset to default configuration
+  "&C": [0, 1, 1],
+  // [V250] 6.2.8 Received line signal (DCD) detector behaviour
+  "&D": [0, 2, 2],
+  // [V250] 6.2.9 Data terminal ready (DTR) behaviour
+  "&F": [0, 0, 0],
+  // [V250] 6.1.2 Set to factory-defined configuration
+  "&K": [0, 6, 3]
+  // [TELIT] 3.5.3.2.9 Flow Control
+};
+var AT_RESP_OK = 0;
+var AT_RESP_CONNECT = 1;
+var AT_RESP_RING = 2;
+var AT_RESP_NO_CARRIER = 3;
+var AT_RESP_ERROR = 4;
+var AT_RESP_NAME = {
+  [AT_RESP_OK]: "OK",
+  [AT_RESP_CONNECT]: "CONNECT",
+  [AT_RESP_RING]: "RING",
+  [AT_RESP_NO_CARRIER]: "NO CARRIER",
+  [AT_RESP_ERROR]: "ERROR"
+};
+var SREG_AUTOANSWER_CNT = 0;
+var SREG_RING_CNT = 1;
+var SREG_ESC = 2;
+var SREG_CR = 3;
+var SREG_LF = 4;
+var SREG_BS = 5;
+var DTR_LOW_KEEP_CONN = 1;
+var DTR_LOW_DROP_CONN = 2;
+var ESC_MIN_PAUSE_MS = 1e3;
+var ESC_MAX_DELAY_MS = 200;
+var CMDLINE_BUF_SIZE = 256;
+var SEND_BUF_SIZE = 512;
+var SEND_BUF_MAX_IDLE_TIME_MS = 5;
+var RE_WS_ADDR = /^ws[s]?:\/\//i;
+var text_encoder = new TextEncoder();
+var text_decoder = new TextDecoder();
+function Modem(bus, options) {
+  this.bus = bus;
+  this.uart = options.uart;
+  this.cli_buffer = new Uint8Array(CMDLINE_BUF_SIZE);
+  this.destroyed = false;
+  this.dtr_state = false;
+  this.rts_state = false;
+  this.sreg = new Uint8Array(6);
+  this.in_data_mode = false;
+  this.data_mode_send_buffer = new Uint8Array(SEND_BUF_SIZE);
+  this.data_mode_send_cursor = 0;
+  this.data_mode_send_timer = null;
+  this.data_mode_esc_timer = null;
+  this.phonebook = options.phonebook || {};
+  this.socket = null;
+  this.reset();
+  this.bus.register(`serial${this.uart}-data-terminal-ready-output`, this.uart_dtr_changed, this);
+  this.bus.register(`serial${this.uart}-request-to-send-output`, this.uart_rts_changed, this);
+  this.bus.register(`serial${this.uart}-output-byte`, this.uart_byte_received, this);
+}
+Modem.prototype.initialize = function() {
+  this.uart_set_dsr(true);
+  this.uart_set_cts(true);
+  this.uart_set_ring(false);
+  this.uart_set_dcd(false);
+  dbg_log(`Modem at UART${this.uart} ready`, LOG_MODEM);
+};
+Modem.prototype.destroy = function() {
+  this.destroyed = true;
+  this.bus.unregister(`serial${this.uart}-data-terminal-ready-output`, this.uart_dtr_changed);
+  this.bus.unregister(`serial${this.uart}-request-to-send-output`, this.uart_rts_changed);
+  this.bus.unregister(`serial${this.uart}-output-byte`, this.uart_byte_received);
+  this.cancel_data_mode_send_timer();
+  this.cancel_data_mode_esc_timer();
+  if (this.socket) {
+    this.socket.close();
+  }
+};
+Modem.prototype.cancel_data_mode_send_timer = function() {
+  if (this.data_mode_send_timer !== null) {
+    clearTimeout(this.data_mode_send_timer);
+    this.data_mode_send_timer = null;
+  }
+};
+Modem.prototype.cancel_data_mode_esc_timer = function() {
+  if (this.data_mode_esc_timer !== null) {
+    clearTimeout(this.data_mode_esc_timer);
+    this.data_mode_esc_timer = null;
+  }
+};
+Modem.prototype.reset = function() {
+  this.do_echo = true;
+  this.cli_cursor = 0;
+  this.cli_overflow = false;
+  this.resp_suppress = false;
+  this.resp_verbose = true;
+  this.use_rtscts_flowctrl = true;
+  this.use_tone_dialling = false;
+  this.dcd_always_on = false;
+  this.dtr_low_behaviour = DTR_LOW_DROP_CONN;
+  this.uart_recv_tm = 0;
+  this.data_mode_esc_count = 0;
+  this.reset_on_disconnect = false;
+  this.sreg[SREG_AUTOANSWER_CNT] = 0;
+  this.sreg[SREG_RING_CNT] = 0;
+  this.sreg[SREG_ESC] = 43;
+  this.sreg[SREG_CR] = 13;
+  this.sreg[SREG_LF] = 10;
+  this.sreg[SREG_BS] = 8;
+};
+Modem.prototype.uart_set_dcd = function(dcd_state) {
+  dbg_log(`DCD=${dcd_state}`, LOG_MODEM);
+  this.bus.send(`serial${this.uart}-carrier-detect-input`, dcd_state);
+};
+Modem.prototype.uart_set_ring = function(ring_state) {
+  dbg_log(`RING=${ring_state}`, LOG_MODEM);
+  this.bus.send(`serial${this.uart}-ring-indicator-input`, ring_state);
+};
+Modem.prototype.uart_set_dsr = function(dsr_state) {
+  dbg_log(`DSR=${dsr_state}`, LOG_MODEM);
+  this.bus.send(`serial${this.uart}-data-set-ready-input`, dsr_state);
+};
+Modem.prototype.uart_set_cts = function(cts_state) {
+  dbg_log(`CTS=${cts_state}`, LOG_MODEM);
+  this.bus.send(`serial${this.uart}-clear-to-send-input`, cts_state);
+};
+Modem.prototype.uart_write_byte = function(data) {
+  this.bus.send(`serial${this.uart}-input`, data);
+};
+Modem.prototype.uart_write = function(str) {
+  for (const ch of text_encoder.encode(str)) {
+    this.uart_write_byte(ch);
+  }
+};
+Modem.prototype.uart_dtr_changed = function(dtr_state) {
+  dtr_state = !!dtr_state;
+  if (this.dtr_state !== dtr_state) {
+    dbg_log(`DTR=${dtr_state}`, LOG_MODEM);
+    this.dtr_state = dtr_state;
+    if (this.socket && !dtr_state) {
+      if (this.dtr_low_behaviour === DTR_LOW_KEEP_CONN) {
+        this.enter_cli_mode();
+        this.cli_write_response_code(AT_RESP_OK);
+      } else if (this.dtr_low_behaviour === DTR_LOW_DROP_CONN) {
+        this.socket.close();
+      }
+    }
+  }
+};
+Modem.prototype.uart_rts_changed = function(rts_state) {
+  rts_state = !!rts_state;
+  if (this.rts_state !== rts_state) {
+    dbg_log(`RTS=${rts_state}`, LOG_MODEM);
+    this.rts_state = rts_state;
+  }
+};
+Modem.prototype.uart_byte_received = function(data) {
+  this.cancel_data_mode_esc_timer();
+  if (this.in_data_mode) {
+    this.data_mode_uart_recv(data);
+  } else {
+    this.cli_mode_uart_recv(data);
+  }
+};
+Modem.prototype.enter_cli_mode = function() {
+  if (this.in_data_mode) {
+    dbg_log(`switching to command mode`, LOG_MODEM);
+    this.in_data_mode = false;
+    this.cancel_data_mode_esc_timer();
+    this.cancel_data_mode_send_timer();
+    this.data_mode_flush();
+    this.uart_set_dsr(true);
+    this.uart_set_cts(true);
+    this.uart_set_ring(false);
+    if (!this.dcd_always_on) {
+      this.uart_set_dcd(this.socket !== null);
+    }
+  }
+};
+Modem.prototype.enter_data_mode = function() {
+  if (!this.in_data_mode) {
+    dbg_log(`switching to data mode`, LOG_MODEM);
+    this.in_data_mode = true;
+    this.data_mode_send_cursor = 0;
+    this.uart_set_ring(false);
+    if (!this.dcd_always_on) {
+      this.uart_set_dcd(true);
+    }
+  }
+};
+Modem.prototype.flush_escape_buffer = function() {
+  for (; this.data_mode_esc_count > 0; this.data_mode_esc_count--) {
+    if (this.in_data_mode) {
+      this.data_mode_send(this.sreg[SREG_ESC]);
+    } else {
+      this.uart_write_byte(this.sreg[SREG_ESC]);
+    }
+  }
+};
+Modem.prototype.data_mode_send = function(data) {
+  if (this.socket) {
+    this.cancel_data_mode_send_timer();
+    this.data_mode_send_buffer[this.data_mode_send_cursor++] = data;
+    if (this.data_mode_send_cursor === this.data_mode_send_buffer.byteLength) {
+      this.data_mode_flush();
+    } else {
+      this.data_mode_send_timer = setTimeout(() => {
+        this.data_mode_flush();
+      }, SEND_BUF_MAX_IDLE_TIME_MS);
+    }
+  }
+};
+Modem.prototype.data_mode_flush = function() {
+  if (this.data_mode_send_cursor && this.socket && this.socket.readyState === WebSocket.OPEN) {
+    if (this.data_mode_send_cursor === this.data_mode_send_buffer.byteLength) {
+      this.socket.send(this.data_mode_send_buffer);
+    } else {
+      this.socket.send(this.data_mode_send_buffer.subarray(0, this.data_mode_send_cursor));
+    }
+  }
+  this.data_mode_send_cursor = 0;
+};
+Modem.prototype.data_mode_uart_recv = function(uart_byte) {
+  if (uart_byte === this.sreg[SREG_ESC] && this.data_mode_esc_count < 3 && (this.data_mode_esc_count > 0 || performance.now() - this.uart_recv_tm > ESC_MIN_PAUSE_MS)) {
+    if (++this.data_mode_esc_count < 3) {
+      this.data_mode_esc_timer = setTimeout(() => {
+        this.data_mode_esc_timer = null;
+        this.flush_escape_buffer();
+      }, ESC_MAX_DELAY_MS);
+    } else {
+      this.data_mode_esc_timer = setTimeout(() => {
+        this.data_mode_esc_timer = null;
+        this.enter_cli_mode();
+        this.flush_escape_buffer();
+        this.cli_write_response_code(AT_RESP_OK);
+      }, ESC_MIN_PAUSE_MS);
+    }
+  } else {
+    this.uart_recv_tm = performance.now();
+    this.flush_escape_buffer();
+    this.data_mode_send(uart_byte);
+  }
+};
+Modem.prototype.cli_mode_uart_recv = function(uart_byte) {
+  if (this.do_echo) {
+    this.uart_write_byte(uart_byte);
+    if (uart_byte === this.sreg[SREG_BS]) {
+      this.uart_write_byte(ASCII_WS);
+      this.uart_write_byte(this.sreg[SREG_BS]);
+    }
+  }
+  switch (uart_byte) {
+    case this.sreg[SREG_BS]:
+      if (this.cli_cursor > 0) {
+        this.cli_cursor--;
+      }
+      break;
+    case this.sreg[SREG_CR]:
+      if (this.cli_overflow) {
+        const data = text_decoder.decode(this.cli_buffer.buffer);
+        dbg_log(`error: AT command buffer overflow: "${data}"`, LOG_MODEM);
+        this.cli_overflow = false;
+      } else {
+        this.cli_exec(text_decoder.decode(this.cli_buffer.slice(0, this.cli_cursor)).replace(/\s/g, ""));
+      }
+      this.cli_cursor = 0;
+      break;
+    case this.sreg[SREG_LF]:
+      break;
+    default:
+      if (this.cli_cursor < this.cli_buffer.length) {
+        this.cli_buffer[this.cli_cursor++] = uart_byte;
+      } else {
+        this.cli_overflow = true;
+        this.uart_write_byte(ASCII_BEL);
+      }
+      break;
+  }
+};
+Modem.prototype.cli_decode_arg = function(cmd_spec, arg) {
+  if (arg === void 0) {
+    if (cmd_spec.length) {
+      if (cmd_spec.length > 2) {
+        return cmd_spec[2];
+      } else {
+        return false;
+      }
+    }
+  } else if (cmd_spec.length < 2 || arg < cmd_spec[0] || arg > cmd_spec[1]) {
+    return false;
+  }
+  return arg;
+};
+Modem.prototype.cli_translate_dial_address = function(dial_address, use_wss_protocol) {
+  let ws_address;
+  if (dial_address in this.phonebook) {
+    ws_address = this.phonebook[dial_address];
+  } else if (dial_address.length) {
+    const m = dial_address.match(/(\d{1,3})[^\d]*(\d{1,3})[^\d]*(\d{1,3})[^\d]*(\d{1,3})[^\d]*(\d{0,5})/);
+    if (m) {
+      const num = (index, limit) => {
+        if (m[index].length) {
+          const n = Number(m[index]);
+          return n < limit ? n : -1;
+        }
+        return void 0;
+      };
+      const n1 = num(1, 256), n2 = num(2, 256), n3 = num(3, 256), n4 = num(4, 256), n5 = num(5, 65536);
+      if (n1 >= 0 && n2 >= 0 && n3 >= 0 && n4 >= 0 && (n5 === void 0 || n5 >= 0)) {
+        ws_address = n5 === void 0 ? `${n1}.${n2}.${n3}.${n4}` : `${n1}.${n2}.${n3}.${n4}:${n5}`;
+      }
+    }
+    if (ws_address === void 0) {
+      ws_address = dial_address;
+    }
+    if (!RE_WS_ADDR.test(ws_address)) {
+      ws_address = (use_wss_protocol ? "wss://" : "ws://") + ws_address;
+    }
+  }
+  return ws_address;
+};
+Modem.prototype.cli_exec_dial = function(dial_address, offset) {
+  let enter_data_mode = true;
+  let use_wss_protocol = this.use_tone_dialling;
+  const index_semi = dial_address.lastIndexOf(";");
+  if (index_semi >= 0) {
+    enter_data_mode = false;
+    dial_address = dial_address.substring(0, index_semi);
+  }
+  if (offset < dial_address.length) {
+    const dial_method = dial_address[offset].toUpperCase();
+    if (dial_method === "T" || dial_method === "P") {
+      offset++;
+      use_wss_protocol = dial_method === "T";
+    }
+  }
+  if (offset < dial_address.length && dial_address[offset] === '"') {
+    offset++;
+    const index_quot = dial_address.indexOf('"', offset);
+    if (index_quot >= 0) {
+      dial_address = dial_address.substring(0, index_quot);
+    }
+  }
+  dial_address = dial_address.substring(offset);
+  const ws_address = this.cli_translate_dial_address(dial_address, use_wss_protocol);
+  if (ws_address === void 0) {
+    dbg_log(`error: invalid dial address "${dial_address}"`, LOG_MODEM);
+    this.cli_write_response_code(AT_RESP_ERROR);
+    return;
+  }
+  dbg_log(`connecting "${ws_address}"`, LOG_MODEM);
+  try {
+    this.socket = new WebSocket(ws_address);
+  } catch (e) {
+    dbg_log(`error: WebSocket constructor failed using address "${ws_address}"`, LOG_MODEM);
+    this.cli_write_response_code(AT_RESP_ERROR);
+    return;
+  }
+  this.socket.binaryType = "arraybuffer";
+  this.socket.addEventListener("open", (event) => {
+    if (enter_data_mode) {
+      this.enter_data_mode();
+      this.cli_write_response_code(AT_RESP_CONNECT);
+    } else {
+      this.cli_write_response_code(AT_RESP_OK);
+    }
+  });
+  this.socket.addEventListener("message", (event) => {
+    if (this.in_data_mode && (!this.use_rtscts_flowctrl || this.rts_state)) {
+      const bytes = new Uint8Array(event.data);
+      for (let i = 0; i < event.data.byteLength; i++) {
+        this.uart_write_byte(bytes[i]);
+      }
+    }
+  });
+  this.socket.addEventListener("close", (event) => {
+    this.socket = null;
+    if (!this.destroyed) {
+      this.enter_cli_mode();
+      if (this.reset_on_disconnect) {
+        this.reset();
+        this.reset_on_disconnect = false;
+      }
+      this.cli_write_response_code(AT_RESP_NO_CARRIER);
+    }
+  });
+};
+Modem.prototype.cli_exec = function(cmdline) {
+  const length = cmdline.length;
+  if (length === 0) {
+    dbg_log(`received empty AT command line`, LOG_MODEM);
+    if (this.socket && this.socket.readyState === WebSocket.CONNECTING) {
+      this.socket.close();
+    } else {
+      this.cli_write_response_code(AT_RESP_OK);
+    }
+    return;
+  }
+  let offset = cmdline.search(/(at|AT)/);
+  if (offset < 0) {
+    dbg_log(`error: missing AT command in "${cmdline}"`, LOG_MODEM);
+    return;
+  }
+  offset += 2;
+  const decode_uint = () => {
+    const start_offset = offset;
+    let acc = 0;
+    while (offset < length) {
+      const digit = cmdline.charCodeAt(offset) - ASCII_ZERO;
+      if (digit < 0 || digit > 9) {
+        break;
+      } else {
+        acc = acc * 10 + digit;
+        offset++;
+      }
+    }
+    return offset === start_offset ? void 0 : acc;
+  };
+  dbg_log(`executing command line "${cmdline}"`, LOG_MODEM);
+  let response_code = true;
+  while (offset < length && response_code === true) {
+    let cmd = cmdline[offset++].toUpperCase();
+    if (offset < length && cmd === "&") {
+      cmd += cmdline[offset++].toUpperCase();
+    }
+    if (!(cmd in AT_COMMANDS)) {
+      dbg_log(`error: unknown command "${cmd}"`, LOG_MODEM);
+      response_code = AT_RESP_ERROR;
+      break;
+    }
+    const cmd_spec = AT_COMMANDS[cmd];
+    let arg;
+    if (cmd_spec !== "custom") {
+      arg = this.cli_decode_arg(cmd_spec, decode_uint());
+      if (arg === false) {
+        dbg_log(`error: bad argument for command "${cmd}"`, LOG_MODEM);
+        response_code = AT_RESP_ERROR;
+        break;
+      }
+    }
+    if (arg !== void 0) {
+      dbg_log(`AT command: "${cmd}${arg}"`, LOG_MODEM);
+    } else {
+      dbg_log(`AT command: "${cmd}"`, LOG_MODEM);
+    }
+    switch (cmd) {
+      case "D":
+        if (this.socket) {
+          response_code = AT_RESP_ERROR;
+        } else {
+          this.cli_exec_dial(cmdline, offset);
+          response_code = false;
+        }
+        break;
+      case "E":
+        this.do_echo = arg === 1;
+        break;
+      case "H":
+        if (this.socket) {
+          this.socket.close();
+          response_code = false;
+        } else {
+          response_code = AT_RESP_ERROR;
+        }
+        break;
+      case "I":
+        this.cli_write_info_text("V86 Modem Emulation");
+        break;
+      case "L":
+        break;
+      case "M":
+        break;
+      case "O":
+        if (this.socket) {
+          this.enter_data_mode();
+          response_code = AT_RESP_CONNECT;
+        } else {
+          response_code = AT_RESP_ERROR;
+        }
+        break;
+      case "P":
+        this.use_tone_dialling = false;
+        break;
+      case "Q":
+        this.resp_suppress = arg === 1;
+        break;
+      case "S":
+        if (offset < length && cmdline[offset] === "?") {
+          offset++;
+          this.cli_write_info_text(this.sreg[arg].toString().padStart(3, "0"));
+        } else if (offset < length && cmdline[offset] === "=") {
+          offset++;
+          const val = decode_uint();
+          if (val !== void 0 && val < 256) {
+            this.sreg[arg] = val;
+          } else {
+            response_code = AT_RESP_ERROR;
+          }
+        } else {
+          response_code = AT_RESP_ERROR;
+        }
+        break;
+      case "T":
+        this.use_tone_dialling = true;
+        break;
+      case "V":
+        this.resp_verbose = arg === 1;
+        break;
+      case "X":
+        break;
+      case "Z":
+      // Z[0]: Reset to default configuration
+      case "&F":
+        if (this.socket) {
+          this.reset_on_disconnect = true;
+          this.socket.close();
+          response_code = false;
+        } else {
+          this.reset();
+        }
+        break;
+      case "&C":
+        this.dcd_always_on = arg === 0;
+        if (this.dcd_always_on) {
+          this.uart_set_dcd(true);
+        } else {
+          this.uart_set_dcd(this.socket !== null);
+        }
+        break;
+      case "&D":
+        this.dtr_low_behaviour = arg;
+        break;
+      case "&K":
+        if (arg === 0 || arg === 3) {
+          this.use_rtscts_flowctrl = arg === 3;
+        } else {
+          response_code = AT_RESP_ERROR;
+        }
+        break;
+      default:
+        dbg_log(`error: command "${cmd}" is without implementation`, LOG_MODEM);
+        response_code = AT_RESP_ERROR;
+        break;
+    }
+  }
+  if (response_code === true) {
+    this.cli_write_response_code(AT_RESP_OK);
+  } else if (typeof response_code === "number") {
+    this.cli_write_response_code(response_code);
+  }
+};
+Modem.prototype.cli_write_info_text = function(text) {
+  dbg_log(`AT info response: "${text}"`, LOG_MODEM);
+  if (this.resp_verbose) {
+    this.uart_write_byte(this.sreg[SREG_CR]);
+    this.uart_write_byte(this.sreg[SREG_LF]);
+  }
+  this.uart_write(text);
+  this.uart_write_byte(this.sreg[SREG_CR]);
+  this.uart_write_byte(this.sreg[SREG_LF]);
+};
+Modem.prototype.cli_write_response_code = function(code) {
+  if (!this.resp_suppress) {
+    const text = AT_RESP_NAME[code in AT_RESP_NAME ? code : AT_RESP_ERROR];
+    if (this.resp_verbose) {
+      dbg_log(`AT response: "${text}"`, LOG_MODEM);
+      this.uart_write_byte(this.sreg[SREG_CR]);
+      this.uart_write_byte(this.sreg[SREG_LF]);
+      this.uart_write(text);
+      this.uart_write_byte(this.sreg[SREG_CR]);
+      this.uart_write_byte(this.sreg[SREG_LF]);
+    } else {
+      dbg_log(`AT response code: "${code} (${text})"`, LOG_MODEM);
+      this.uart_write(code.toString());
+      this.uart_write_byte(this.sreg[SREG_CR]);
+    }
+  }
+};
+
 // src/browser/starter.js
 function V86(options) {
   if (typeof options.log_level === "number") {
@@ -24393,6 +22905,9 @@ function V86(options) {
   this.cpu_is_running = false;
   this.cpu_exception_hook = function(n) {
   };
+  if (options.microtick) {
+    v86.microtick = options.microtick;
+  }
   const bus = Bus.create();
   this.bus = bus[0];
   this.emulator_bus = bus[1];
@@ -24456,13 +22971,9 @@ function V86(options) {
     "mmap_write128": function(addr, value0, value1, value2, value3) {
       cpu.mmap_write128(addr, value0, value1, value2, value3);
     },
-    // Demand-paging hook: called from do_page_walk when GPA >= PAGED_THRESHOLD.
-    // Delegates to cpu._swap_page_in_hook (set by do86/linux-vm.ts after emulator-loaded).
-    // for_writing: non-zero when the TLB entry is for a write — page store marks it dirty.
-    // Returns the WASM byte offset of the hot frame, or -1 if paging is not enabled.
-    "swap_page_in": function(gpa, for_writing) {
-      return cpu.swap_page_in(gpa, for_writing);
-    },
+    // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
+    "ram_load": (extent, ptr) => +options.ram_store.load(extent, new Uint8Array(wasm_memory.buffer, ptr, 65536)),
+    "ram_store": (extent, ptr) => options.ram_store.store(extent, new Uint8Array(wasm_memory.buffer, ptr, 65536)),
     "log_from_wasm": function(offset, len) {
       const str = read_sized_string_from_mem(wasm_memory, offset, len);
       dbg_log(str, LOG_CPU);
@@ -24474,8 +22985,15 @@ function V86(options) {
     "dbg_trace_from_wasm": function() {
       dbg_trace(LOG_CPU);
     },
-    "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) => {
-      cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len);
+    "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) => cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len),
+    "jit_known_entry_points": (key_low, key_high, out, max) => {
+      const known = options.jit_modules && options.jit_modules.known_entry_points(key_low >>> 0, key_high >>> 0);
+      if (!known) {
+        return 0;
+      }
+      const count = Math.min(known.length, max);
+      new Uint16Array(wasm_memory.buffer, out, count).set(known.subarray(0, count));
+      return count;
     },
     "jit_clear_func": (wasm_table_index) => cpu.jit_clear_func(wasm_table_index),
     "jit_clear_all_funcs": () => cpu.jit_clear_all_funcs(),
@@ -24532,6 +23050,9 @@ function V86(options) {
     exports["rust_init"]();
     const emulator = this.v86 = new v86(this.emulator_bus, { exports, wasm_table });
     cpu = emulator.cpu;
+    if (options.yield) {
+      emulator.yield = (t, tick) => options.yield(t, () => emulator.yield_callback(tick));
+    }
     this.continue_init(emulator, options);
   });
   this.zstd_worker = null;
@@ -24548,20 +23069,38 @@ V86.prototype.continue_init = async function(emulator, options) {
   }, this);
   var settings = {};
   const boot_order = options.boot_order ? options.boot_order : options.fda ? BOOT_ORDER_FD_FIRST : options.hda ? BOOT_ORDER_HD_FIRST : BOOT_ORDER_CD_FIRST;
+  if (options.modem) {
+    settings.modem = options.modem;
+    switch (options.modem.uart) {
+      case 1:
+        options.uart1 = true;
+        break;
+      case 2:
+        options.uart2 = true;
+        break;
+      case 3:
+        options.uart3 = true;
+        break;
+    }
+  }
   settings.acpi = options.acpi;
-  settings.ahci_disk_size = options.ahci_disk_size;
   settings.disable_jit = options.disable_jit;
+  settings.jit_modules = options.jit_modules;
   settings.load_devices = true;
   settings.memory_size = options.memory_size || 64 * 1024 * 1024;
+  settings.memory_pool_size = options.memory_pool_size;
+  settings.ram_store = options.ram_store;
+  settings.cpu_count = options.cpu_count || 1;
   settings.vga_memory_size = options.vga_memory_size || 8 * 1024 * 1024;
-  settings.logical_memory_size = options.logical_memory_size || settings.memory_size;
   settings.boot_order = boot_order;
   settings.fastboot = options.fastboot || false;
+  settings.bootmenu = options.bootmenu || false;
   settings.fda = void 0;
   settings.fdb = void 0;
   settings.uart1 = options.uart1;
   settings.uart2 = options.uart2;
   settings.uart3 = options.uart3;
+  settings.parallel1 = options.parallel1;
   settings.cmdline = options.cmdline;
   settings.preserve_mac_from_state_image = options.preserve_mac_from_state_image;
   settings.mac_address_translation = options.mac_address_translation;
@@ -24569,7 +23108,9 @@ V86.prototype.continue_init = async function(emulator, options) {
   settings.virtio_balloon = options.virtio_balloon;
   settings.virtio_console = !!options.virtio_console;
   const relay_url = options.network_relay_url || options.net_device && options.net_device.relay_url;
-  if (relay_url) {
+  if (options.network_adapter) {
+    this.network_adapter = options.network_adapter(this.bus);
+  } else if (relay_url) {
     if (relay_url === "fetch") {
       this.network_adapter = new FetchNetworkAdapter(this.bus, options.net_device);
     } else if (relay_url === "inbrowser") {
@@ -24580,7 +23121,7 @@ V86.prototype.continue_init = async function(emulator, options) {
       this.network_adapter = new NetworkAdapter(relay_url, this.bus);
     }
   }
-  settings.net_device = options.net_device || { type: "ne2k" };
+  settings.net_device = Object.assign({ type: "ne2k" }, options.net_device);
   const screen_options = options.screen || {};
   if (options.screen_container) {
     screen_options.container = options.screen_container;
@@ -24591,8 +23132,17 @@ V86.prototype.continue_init = async function(emulator, options) {
   if (!options.disable_mouse) {
     this.mouse_adapter = new MouseAdapter(this.bus, screen_options.container);
   }
+  this.absolute_pointer_enabled = false;
+  this.bus.register("vmware-absolute-mouse", function(enabled) {
+    if (enabled && !this.absolute_pointer_enabled && typeof document !== "undefined" && document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    this.absolute_pointer_enabled = enabled;
+  }, this);
   if (screen_options.container) {
     this.screen_adapter = new ScreenAdapter(screen_options, () => this.v86.cpu.devices.vga && this.v86.cpu.devices.vga.screen_fill_buffer());
+  } else if (screen_options.ansi) {
+    this.screen_adapter = new ANSIScreenAdapter(screen_options);
   } else {
     this.screen_adapter = new DummyScreenAdapter(screen_options);
   }
@@ -24618,6 +23168,9 @@ V86.prototype.continue_init = async function(emulator, options) {
     this.virtio_console_adapter = new VirtioConsoleAdapterXtermJS(virtio_console_settings.container, this.bus, xterm_lib);
   } else if (virtio_console_settings?.type === "textarea") {
     this.virtio_console_adapter = new VirtioConsoleAdapter(virtio_console_settings.container, this.bus);
+  }
+  if (settings.modem) {
+    this.modem = new Modem(this.bus, settings.modem);
   }
   if (!options.disable_speaker) {
     this.speaker_adapter = new SpeakerAdapter(this.bus);
@@ -24659,6 +23212,12 @@ V86.prototype.continue_init = async function(emulator, options) {
         break;
       case "fs9p_json":
         settings.fs9p_json = buffer;
+        break;
+      case "ahci0":
+      case "ahci1":
+      case "ahci2":
+      case "ahci3":
+        settings.ahci_disks[+name[4]] = buffer;
         break;
       default:
         dbg_assert(false, name);
@@ -24709,6 +23268,8 @@ V86.prototype.continue_init = async function(emulator, options) {
   add_file("multiboot", options.multiboot);
   add_file("bzimage", options.bzimage);
   add_file("initrd", options.initrd);
+  settings.ahci_disks = [];
+  (options.ahci || []).forEach((disk, port) => add_file("ahci" + port, disk));
   if (options.filesystem && options.filesystem.handle9p) {
     settings.handle9p = options.filesystem.handle9p;
   } else if (options.filesystem && options.filesystem.proxy_url) {
@@ -24741,7 +23302,7 @@ V86.prototype.continue_init = async function(emulator, options) {
   var total = files_to_load.length;
   var cont = function(index) {
     if (index === total) {
-      Promise.resolve().then(done.bind(this));
+      setTimeout(done.bind(this), 0);
       return;
     }
     var f = files_to_load[index];
@@ -24810,7 +23371,16 @@ V86.prototype.continue_init = async function(emulator, options) {
     }
     this.serial_adapter && this.serial_adapter.show && this.serial_adapter.show();
     this.virtio_console_adapter && this.virtio_console_adapter.show && this.virtio_console_adapter.show();
+    if (!settings.initial_state) {
+      if (settings.hda) {
+        await new Promise((resolve) => settings.hda.get_and_cache(0, 512, resolve));
+      }
+      if (settings.hdb) {
+        await new Promise((resolve) => settings.hdb.get_and_cache(0, 512, resolve));
+      }
+    }
     this.v86.init(settings);
+    this.modem && this.modem.initialize();
     if (settings.initial_state) {
       emulator.restore_state(settings.initial_state);
       settings.initial_state = void 0;
@@ -24952,6 +23522,7 @@ V86.prototype.destroy = async function() {
   this.serial_adapter && this.serial_adapter.destroy();
   this.speaker_adapter && this.speaker_adapter.destroy();
   this.virtio_console_adapter && this.virtio_console_adapter.destroy();
+  this.modem && this.modem.destroy();
 };
 V86.prototype.restart = function() {
   this.v86.restart();
@@ -25110,6 +23681,7 @@ V86.prototype.lock_mouse = async function() {
 V86.prototype.mouse_set_enabled = function(enabled) {
   if (this.mouse_adapter) {
     this.mouse_adapter.emu_enabled = enabled;
+    this.mouse_adapter.update_cursor();
   }
 };
 V86.prototype.mouse_set_status = V86.prototype.mouse_set_enabled;
@@ -25128,9 +23700,6 @@ V86.prototype.serial_send_bytes = function(serial, data) {
   for (var i = 0; i < data.length; i++) {
     this.bus.send("serial" + serial + "-input", data[i]);
   }
-};
-V86.prototype.serial_set_modem_status = function(serial, status) {
-  this.bus.send("serial" + serial + "-modem-status-input", status);
 };
 V86.prototype.serial_set_carrier_detect = function(serial, status) {
   this.bus.send("serial" + serial + "-carrier-detect-input", status);
@@ -25286,16 +23855,6 @@ function FileNotFoundError(message) {
   this.message = message || "File not found";
 }
 FileNotFoundError.prototype = Error.prototype;
-Object.defineProperty(V86, "microtick", {
-  get: function() {
-    return v86.microtick;
-  },
-  set: function(fn) {
-    v86.microtick = fn;
-  },
-  enumerable: true,
-  configurable: true
-});
 if (typeof module !== "undefined" && typeof module.exports !== "undefined") {
   module.exports["V86"] = V86;
 } else if (typeof window !== "undefined") {
@@ -25304,6 +23863,7 @@ if (typeof module !== "undefined" && typeof module.exports !== "undefined") {
   self["V86"] = V86;
 }
 export {
-  V86
+  V86,
+  fake_network_exports as fake_network
 };
 //# sourceMappingURL=libv86.mjs.map

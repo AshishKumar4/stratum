@@ -1,6 +1,6 @@
 // See Intel's System Programming Guide
 
-use crate::cpu::{cpu::js, global_pointers::acpi_enabled, ioapic};
+use crate::cpu::{cpu::js, global_pointers::acpi_enabled, ioapic, smp};
 use std::sync::{Mutex, MutexGuard};
 
 const APIC_LOG_VERBOSE: bool = false;
@@ -30,9 +30,13 @@ const DESTINATION_MODES: [&str; 2] = ["physical", "logical"];
 
 const IOAPIC_CONFIG_MASKED: u32 = 0x10000;
 
+const IOAPIC_DELIVERY_STARTUP: u8 = 6;
 const IOAPIC_DELIVERY_INIT: u8 = 5;
 const IOAPIC_DELIVERY_NMI: u8 = 4;
+const IOAPIC_DELIVERY_LOWEST_PRIORITY: u8 = 1;
 const IOAPIC_DELIVERY_FIXED: u8 = 0;
+
+const ICR_LEVEL_ASSERT: u32 = 1 << 14;
 
 // keep in sync with cpu.js
 #[allow(dead_code)]
@@ -77,7 +81,7 @@ pub struct Apic {
     lvt_thermal_sensor: u32,
 }
 
-static APIC: Mutex<Apic> = Mutex::new(Apic {
+const INITIAL_APIC: Apic = Apic {
     apic_id: 0,
     timer_divider: 0,
     timer_divider_shift: 1,
@@ -101,18 +105,33 @@ static APIC: Mutex<Apic> = Mutex::new(Apic {
     local_destination: 0,
     error: 0,
     read_error: 0,
-});
+};
 
-pub fn get_apic() -> MutexGuard<'static, Apic> { APIC.try_lock().unwrap() }
+/// The local APICs of all cpus. Registers are those of the cpu that executes (smp::current);
+/// interrupts go to the cpus that a destination names
+pub struct Apics([Apic; smp::MAX_CPUS]);
 
+static APICS: Mutex<Apics> = Mutex::new(Apics([INITIAL_APIC; smp::MAX_CPUS]));
+
+pub fn get_apics() -> MutexGuard<'static, Apics> { APICS.try_lock().unwrap() }
+
+/// The APICs are one after the other, APIC_STRUCT_SIZE bytes each
 #[no_mangle]
-pub fn get_apic_addr() -> u32 { &raw mut *get_apic() as u32 }
+pub fn get_apic_addr() -> u32 { &raw mut get_apics().0 as u32 }
+
+/// Give every cpu its id. Called when the cpus are created
+pub fn init(cpu_count: usize) {
+    let mut apics = get_apics();
+    for i in 0..cpu_count {
+        apics.0[i].apic_id = (i as u32) << 24;
+    }
+}
 
 pub fn read32(addr: u32) -> u32 {
     if unsafe { !*acpi_enabled } {
         return 0;
     }
-    read32_internal(&mut get_apic(), addr)
+    read32_internal(&mut get_apics().0[smp::current()], addr)
 }
 
 fn read32_internal(apic: &mut Apic, addr: u32) -> u32 {
@@ -290,10 +309,11 @@ pub fn write32(addr: u32, value: u32) {
     if unsafe { !*acpi_enabled } {
         return;
     }
-    write32_internal(&mut get_apic(), addr, value)
+    write32_internal(&mut get_apics(), smp::current(), addr, value)
 }
 
-fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
+fn write32_internal(apics: &mut Apics, current: usize, addr: u32, value: u32) {
+    let apic = &mut apics.0[current];
     match addr {
         0x20 => {
             dbg_log!("APIC write id: {:08x}", value >> 8);
@@ -320,7 +340,7 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
                 register_clear_bit(&mut apic.isr, highest_isr);
                 if register_get_bit(&apic.tmr, highest_isr) {
                     // Send eoi to all IO APICs
-                    ioapic::remote_eoi(apic, highest_isr);
+                    ioapic::remote_eoi(apics, highest_isr);
                 }
             }
             else {
@@ -367,14 +387,15 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
                 ["no", "self", "all with self", "all without self"][destination_shorthand as usize]
             );
 
-            let mut value = value;
-            value &= !(1 << 12);
-            apic.icr0 = value;
+            apic.icr0 = value & !(1 << 12);
 
-            if destination_shorthand == 0 {
+            if delivery_mode == IOAPIC_DELIVERY_INIT && value & ICR_LEVEL_ASSERT == 0 {
+                // INIT level de-assert only synchronises arbitration ids
+            }
+            else if destination_shorthand == 0 {
                 // no shorthand
                 route(
-                    apic,
+                    apics,
                     vector,
                     delivery_mode,
                     is_level,
@@ -384,17 +405,15 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
             }
             else if destination_shorthand == 1 {
                 // self
-                deliver(apic, vector, IOAPIC_DELIVERY_FIXED, is_level);
-            }
-            else if destination_shorthand == 2 {
-                // all including self
-                deliver(apic, vector, delivery_mode, is_level);
-            }
-            else if destination_shorthand == 3 {
-                // all but self
+                deliver(apics, current, vector, IOAPIC_DELIVERY_FIXED, is_level);
             }
             else {
-                dbg_assert!(false);
+                // all including self (2), all but self (3)
+                for cpu in 0..smp::cpu_count() {
+                    if destination_shorthand == 2 || cpu != current {
+                        deliver(apics, cpu, vector, delivery_mode, is_level);
+                    }
+                }
             }
         },
 
@@ -474,10 +493,17 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
     }
 }
 
+/// Run the timers of all cpus. Returns the time until the next one fires
 #[no_mangle]
-pub fn apic_timer(now: f64) -> f64 { timer(&mut get_apic(), now) }
+pub fn apic_timer(now: f64) -> f64 {
+    let mut apics = get_apics();
+    (0..smp::cpu_count())
+        .map(|cpu| timer(&mut apics, cpu, now))
+        .fold(100.0, f64::min)
+}
 
-fn timer(apic: &mut Apic, now: f64) -> f64 {
+fn timer(apics: &mut Apics, cpu: usize, now: f64) -> f64 {
+    let apic = &mut apics.0[cpu];
     if apic.timer_initial_count == 0 || apic.timer_current_count == 0 {
         return 100.0;
     }
@@ -531,44 +557,64 @@ fn timer(apic: &mut Apic, now: f64) -> f64 {
         }
 
         if apic.lvt_timer & IOAPIC_CONFIG_MASKED == 0 {
-            deliver(
-                apic,
-                (apic.lvt_timer & 0xFF) as u8,
-                IOAPIC_DELIVERY_FIXED,
-                false,
-            );
+            let vector = (apic.lvt_timer & 0xFF) as u8;
+            deliver(apics, cpu, vector, IOAPIC_DELIVERY_FIXED, false);
         }
     }
 
+    let apic = &apics.0[cpu];
     apic.timer_last_tick + time_per_interrupt - now
 }
 
+/// Deliver an interrupt to the cpus that the destination names: an APIC id (0xFF for all) in
+/// physical mode, a set of bits of the logical destination registers in logical mode
 pub fn route(
-    apic: &mut Apic,
+    apics: &mut Apics,
     vector: u8,
     mode: u8,
     is_level: bool,
-    _destination: u8,
-    _destination_mode: u8,
+    destination: u8,
+    destination_mode: u8,
 ) {
-    // TODO
-    deliver(apic, vector, mode, is_level);
+    for cpu in 0..smp::cpu_count() {
+        let apic = &apics.0[cpu];
+        let is_destination = if destination_mode == 0 {
+            destination == 0xFF || destination == (apic.apic_id >> 24) as u8
+        }
+        else {
+            destination & (apic.local_destination >> 24) as u8 != 0
+        };
+        if is_destination {
+            deliver(apics, cpu, vector, mode, is_level);
+            if mode == IOAPIC_DELIVERY_LOWEST_PRIORITY {
+                // any one of the destinations may take it
+                return;
+            }
+        }
+    }
 }
 
-fn deliver(apic: &mut Apic, vector: u8, mode: u8, is_level: bool) {
+fn deliver(apics: &mut Apics, cpu: usize, vector: u8, mode: u8, is_level: bool) {
     if APIC_LOG_VERBOSE {
-        dbg_log!("Deliver {:02x} mode={} level={}", vector, mode, is_level);
+        dbg_log!("Deliver {:02x} to cpu {} mode={} level={}", vector, cpu, mode, is_level);
     }
 
     if mode == IOAPIC_DELIVERY_INIT {
-        // TODO
+        smp::post_init(cpu);
+        return;
+    }
+
+    if mode == IOAPIC_DELIVERY_STARTUP {
+        smp::post_startup(cpu, vector);
         return;
     }
 
     if mode == IOAPIC_DELIVERY_NMI {
-        // TODO
+        smp::post_nmi(cpu);
         return;
     }
+
+    let apic = &mut apics.0[cpu];
 
     if vector < 0x10 || vector == 0xFF {
         dbg_assert!(false, "TODO: Invalid vector: {:x}", vector);
@@ -607,9 +653,17 @@ fn highest_isr(apic: &mut Apic) -> Option<u8> {
     highest
 }
 
-pub fn acknowledge_irq() -> Option<u8> { acknowledge_irq_internal(&mut get_apic()) }
+/// Take the next interrupt of the cpu that executes
+pub fn acknowledge_irq() -> Option<u8> {
+    acknowledge_irq_internal(&mut get_apics().0[smp::current()])
+}
 
-fn acknowledge_irq_internal(apic: &mut Apic) -> Option<u8> {
+/// Whether a cpu has an interrupt that it would take with interrupts enabled
+pub fn has_deliverable_irq(cpu: usize) -> bool {
+    deliverable_irq(&mut get_apics().0[cpu]).is_some()
+}
+
+fn deliverable_irq(apic: &mut Apic) -> Option<u8> {
     let highest_irr = match highest_irr(apic) {
         None => return None,
         Some(x) => x,
@@ -634,6 +688,12 @@ fn acknowledge_irq_internal(apic: &mut Apic) -> Option<u8> {
         }
         return None;
     }
+
+    Some(highest_irr)
+}
+
+fn acknowledge_irq_internal(apic: &mut Apic) -> Option<u8> {
+    let highest_irr = deliverable_irq(apic)?;
 
     register_clear_bit(&mut apic.irr, highest_irr);
     register_set_bit(&mut apic.isr, highest_irr);

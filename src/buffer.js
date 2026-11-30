@@ -741,7 +741,12 @@ export function buffer_from_object(obj, zstd_decompress_worker)
 {
     // TODO: accept Uint8Array, ArrayBuffer, File, url rather than { url }
 
-    if(obj.buffer instanceof ArrayBuffer)
+    if(typeof obj.get === "function" && typeof obj.set === "function")
+    {
+        // The host's own storage. It implements the interface of the buffers in this file
+        return obj;
+    }
+    else if(obj.buffer instanceof ArrayBuffer)
     {
         return new SyncBuffer(obj.buffer);
     }

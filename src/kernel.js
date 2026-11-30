@@ -39,7 +39,10 @@ const LINUX_BOOT_HDR_LOADFLAGS_KEEP_SEGMENTS = 1 << 6;
 const LINUX_BOOT_HDR_LOADFLAGS_CAN_USE_HEAPS = 1 << 7;
 
 
-export function load_kernel(mem8, bzimage, initrd, cmdline)
+/**
+ * @param {{ write_blob: function(Uint8Array, number) }} cpu Guest memory by physical address
+ */
+export function load_kernel(cpu, bzimage, initrd, cmdline)
 {
     dbg_log("Trying to load kernel of size " + bzimage.byteLength);
 
@@ -140,10 +143,7 @@ export function load_kernel(mem8, bzimage, initrd, cmdline)
     dbg_log("cmd_line_ptr=" + h(cmd_line_ptr));
 
     bzimage32[LINUX_BOOT_HDR_CMD_LINE_PTR >> 2] = cmd_line_ptr;
-    for(let i = 0; i < cmdline.length; i++)
-    {
-        mem8[cmd_line_ptr + i] = cmdline.charCodeAt(i);
-    }
+    cpu.write_blob(Uint8Array.from(cmdline, c => c.charCodeAt(0)), cmd_line_ptr);
 
     const prot_mode_kernel_start = (setup_sects + 1) * 512;
     dbg_log("prot_mode_kernel_start=" + h(prot_mode_kernel_start));
@@ -161,7 +161,7 @@ export function load_kernel(mem8, bzimage, initrd, cmdline)
 
         dbg_assert(KERNEL_HIGH_ADDRESS + protected_mode_kernel.length < ramdisk_address);
 
-        mem8.set(new Uint8Array(initrd), ramdisk_address);
+        cpu.write_blob(new Uint8Array(initrd), ramdisk_address);
     }
 
     bzimage32[LINUX_BOOT_HDR_RAMDISK_IMAGE >> 2] = ramdisk_address;
@@ -169,8 +169,8 @@ export function load_kernel(mem8, bzimage, initrd, cmdline)
 
     dbg_assert(base_ptr + real_mode_kernel.length < 0xA0000);
 
-    mem8.set(real_mode_kernel, base_ptr);
-    mem8.set(protected_mode_kernel, KERNEL_HIGH_ADDRESS);
+    cpu.write_blob(real_mode_kernel, base_ptr);
+    cpu.write_blob(protected_mode_kernel, KERNEL_HIGH_ADDRESS);
 
     return {
         name: "genroms/kernel.bin",

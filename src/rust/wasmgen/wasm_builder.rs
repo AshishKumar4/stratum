@@ -67,7 +67,10 @@ impl FunctionType {
     pub const LAST: FunctionType = FunctionType::FN4_I32_I64_I64_I32_RET;
 }
 
-pub const WASM_MODULE_ARGUMENT_COUNT: u8 = 1;
+// The generated function takes the entry state and its own index in the wasm table, shifted
+// left by 16. The index is an argument rather than a constant, so the bytes of a module depend
+// only on the code it was generated from
+pub const WASM_MODULE_ARGUMENT_COUNT: u8 = 2;
 
 pub struct WasmBuilder {
     output: Vec<u8>,
@@ -91,6 +94,7 @@ pub struct WasmBuilder {
     free_locals_i64: Vec<WasmLocalI64>,
     local_count: u8,
     pub arg_local_initial_state: WasmLocal,
+    pub arg_local_wasm_table_index_shl16: WasmLocal,
 }
 
 #[derive(Eq, PartialEq)]
@@ -137,6 +141,7 @@ impl WasmBuilder {
             free_locals_i64: Vec::with_capacity(8),
             local_count: 0,
             arg_local_initial_state: WasmLocal(0),
+            arg_local_wasm_table_index_shl16: WasmLocal(1),
         };
         b.init();
         b
@@ -516,7 +521,7 @@ impl WasmBuilder {
         self.output.push(op::SC_FUNCTION);
         self.output.push(2); // length of this section
         self.output.push(1); // count of signature indices
-        self.output.push(FunctionType::FN1.to_u8());
+        self.output.push(FunctionType::FN2.to_u8());
     }
 
     pub fn write_export_section(&mut self) {

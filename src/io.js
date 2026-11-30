@@ -28,7 +28,7 @@ export function IO(cpu)
         this.ports[i] = this.create_empty_entry();
     }
 
-    var memory_size = cpu.memory_size[0];
+    var memory_size = cpu.guest_memory_size;
 
     for(var i = 0; (i << MMAP_BLOCK_BITS) < memory_size; i++)
     {

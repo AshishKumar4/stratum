@@ -4,6 +4,7 @@
 // Safety of allow(static_mut_refs) in this file:
 // These following two globals are not passed anywhere, only built-in function are called on them
 static mut dirty_bitmap: Vec<u64> = Vec::new();
+static mut unsaved_bitmap: Vec<u64> = Vec::new();
 static mut dest_buffer: Vec<u32> = Vec::new();
 // 256-entry palette for 8bpp mode. JS writes palette entries here via svga_palette_get_ptr,
 // then calls svga_fill_pixel_buffer_8bpp to do SIMD-accelerated indexed→RGBX conversion.
@@ -23,13 +24,23 @@ pub unsafe fn svga_allocate_dest_buffer(size: u32) -> u32 {
     dest_buffer.as_mut_ptr() as u32
 }
 
-pub unsafe fn set_dirty_bitmap_size(size: u32) { dirty_bitmap.resize(size as usize, 0); }
+pub unsafe fn set_dirty_bitmap_size(size: u32) {
+    dirty_bitmap.resize(size as usize, 0);
+    unsaved_bitmap.resize(size as usize, 0);
+}
 
 pub unsafe fn mark_dirty(addr: u32) {
     let page = (addr - memory::VGA_LFB_ADDRESS) >> 12;
     dbg_assert!(((page >> 6) as usize) < dirty_bitmap.len());
-    *dirty_bitmap.get_unchecked_mut((page >> 6) as usize) |= 1 << (page & 63)
+    *dirty_bitmap.get_unchecked_mut((page >> 6) as usize) |= 1 << (page & 63);
+    *unsaved_bitmap.get_unchecked_mut((page >> 6) as usize) |= 1 << (page & 63)
 }
+
+/// One bit per page of video memory that was written since the host last cleared the bit.
+/// Unlike the dirty bitmap, drawing the screen does not clear it: a host that keeps video
+/// memory in a store uses it to save only what changed
+#[no_mangle]
+pub unsafe fn svga_unsaved_bitmap() -> u32 { unsaved_bitmap.as_mut_ptr() as u32 }
 
 #[no_mangle]
 pub unsafe fn svga_mark_dirty() {
@@ -234,16 +245,20 @@ pub unsafe fn svga_palette_get_ptr() -> u32 { palette_buffer.as_ptr() as u32 }
 /// 8bpp palette lookup: called from JavaScript to convert indexed-color SVGA framebuffer
 /// to RGBX pixel buffer using the VGA 256-color palette stored in palette_buffer.
 ///
+/// `svga_offset`: start of the visible part of video memory (page flipping)
 /// `pixel_count`: number of pixels to convert
 ///
 /// JS must first copy vga256_palette into palette_buffer (via svga_palette_get_ptr).
 /// Reads from vga_mem8, writes to dest_buffer with BGRX→RGBX conversion.
 #[no_mangle]
-pub unsafe fn svga_fill_pixel_buffer_8bpp(pixel_count: u32) {
+pub unsafe fn svga_fill_pixel_buffer_8bpp(svga_offset: u32, pixel_count: u32) {
     let palette_ptr = palette_buffer.as_ptr();
-    let src = memory::vga_mem8 as *const u8;
+    let svga_offset = u32::min(svga_offset, memory::vga_memory_size);
+    let src = memory::vga_mem8.offset(svga_offset as isize) as *const u8;
     let dest = dest_buffer.as_mut_ptr();
-    let count = u32::min(pixel_count, dest_buffer.len() as u32) as isize;
+    let count = pixel_count
+        .min(dest_buffer.len() as u32)
+        .min(memory::vga_memory_size - svga_offset) as isize;
 
     #[cfg(target_feature = "simd128")]
     {

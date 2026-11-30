@@ -29,6 +29,7 @@ use crate::cpu::misc_instr::{
 };
 use crate::cpu::misc_instr::{lar, lsl, verr, verw};
 use crate::cpu::misc_instr::{lss16, lss32};
+use crate::cpu::smp;
 use crate::cpu::sse_instr::*;
 
 #[cfg(target_feature = "simd128")]
@@ -1323,6 +1324,9 @@ pub unsafe fn instr_0F32() {
                 low = APIC_MEM_ADDRESS as i32;
                 if *apic_enabled {
                     low |= IA32_APIC_BASE_EN
+                }
+                if smp::current() == 0 {
+                    low |= IA32_APIC_BASE_BSP
                 }
             }
         },
@@ -3323,7 +3327,8 @@ pub unsafe fn instr_0FA2() {
 
         1 => {
             eax = 3 | 7 << 4 | 6 << 8; // pentium3
-            ebx = 1 << 16 | 8 << 8; // cpu count, clflush size
+            // cpu count per package, clflush size, initial apic id
+            ebx = 1 << 16 | 8 << 8 | (smp::current() as i32) << 24;
             ecx = 1 << 0 | 1 << 23 | 1 << 30; // sse3, popcnt, rdrand
             let vme = 0 << 1;
             if config::VMWARE_HYPERVISOR_PORT {

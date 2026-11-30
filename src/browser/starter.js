@@ -24,6 +24,10 @@ import { MemoryFileStorage, ServerFileStorageWrapper } from "./filestorage.js";
 import { SyncBuffer, buffer_from_object } from "../buffer.js";
 import { FS } from "../../lib/filesystem.js";
 
+// The pieces of the emulated network stack, for hosts that write their own adapter
+// (options.network_adapter)
+export * as fake_network from "./fake_network.js";
+
 /**
  * Constructor for emulator instances.
  *
@@ -52,6 +56,13 @@ export function V86(options)
 
     this.cpu_is_running = false;
     this.cpu_exception_hook = function(n) {};
+
+    if(options.microtick)
+    {
+        // The clock of all emulated hardware. A host whose own clock stands still while code
+        // runs (Cloudflare Workers) supplies one. XXX: Shared between all emulator instances
+        v86.microtick = options.microtick;
+    }
 
     const bus = Bus.create();
     this.bus = bus[0];
@@ -88,11 +99,11 @@ export function V86(options)
             cpu.mmap_write128(addr, value0, value1, value2, value3);
         },
 
-        // Demand-paging hook: called from do_page_walk when GPA >= PAGED_THRESHOLD.
-        // Delegates to cpu._swap_page_in_hook (set by do86/linux-vm.ts after emulator-loaded).
-        // for_writing: non-zero when the TLB entry is for a write — page store marks it dirty.
-        // Returns the WASM byte offset of the hot frame, or -1 if paging is not enabled.
-        "swap_page_in": function(gpa, for_writing) { return cpu.swap_page_in(gpa, for_writing); },
+        // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
+        "ram_load": (extent, ptr) =>
+            +options.ram_store.load(extent, new Uint8Array(wasm_memory.buffer, ptr, 0x10000)),
+        "ram_store": (extent, ptr) =>
+            options.ram_store.store(extent, new Uint8Array(wasm_memory.buffer, ptr, 0x10000)),
 
         "log_from_wasm": function(offset, len) {
             const str = read_sized_string_from_mem(wasm_memory, offset, len);
@@ -106,8 +117,19 @@ export function V86(options)
             dbg_trace(LOG_CPU);
         },
 
-        "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) => {
-            cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len);
+        "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) =>
+            cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len),
+        "jit_known_entry_points": (key_low, key_high, out, max) =>
+        {
+            const known = options.jit_modules &&
+                options.jit_modules.known_entry_points(key_low >>> 0, key_high >>> 0);
+            if(!known)
+            {
+                return 0;
+            }
+            const count = Math.min(known.length, max);
+            new Uint16Array(wasm_memory.buffer, out, count).set(known.subarray(0, count));
+            return count;
         },
         "jit_clear_func": (wasm_table_index) => cpu.jit_clear_func(wasm_table_index),
         "jit_clear_all_funcs": () => cpu.jit_clear_all_funcs(),
@@ -188,6 +210,14 @@ export function V86(options)
             const emulator = this.v86 = new v86(this.emulator_bus, { exports, wasm_table });
             cpu = emulator.cpu;
 
+            if(options.yield)
+            {
+                // The host schedules the emulator: yield(t, resume) is called after each run of
+                // the cpu, with the time in ms that the guest has nothing to do. resume()
+                // continues, unless something else continued in the meantime
+                emulator.yield = (t, tick) => options.yield(t, () => emulator.yield_callback(tick));
+            }
+
             this.continue_init(emulator, options);
         });
 
@@ -234,15 +264,14 @@ V86.prototype.continue_init = async function(emulator, options)
     }
 
     settings.acpi = options.acpi;
-    settings.ahci_disk_size = options.ahci_disk_size;
     settings.disable_jit = options.disable_jit;
+    settings.jit_modules = options.jit_modules;
     settings.load_devices = true;
     settings.memory_size = options.memory_size || 64 * 1024 * 1024;
+    settings.memory_pool_size = options.memory_pool_size;
+    settings.ram_store = options.ram_store;
+    settings.cpu_count = options.cpu_count || 1;
     settings.vga_memory_size = options.vga_memory_size || 8 * 1024 * 1024;
-    // logical_memory_size: what the guest BIOS reports to the OS (may exceed memory_size
-    // when demand-paging is active — the difference is backed by DO SQLite via swap_page_in).
-    // Defaults to memory_size so existing callers are unaffected.
-    settings.logical_memory_size = options.logical_memory_size || settings.memory_size;
     settings.boot_order = boot_order;
     settings.fastboot = options.fastboot || false;
     settings.bootmenu = options.bootmenu || false;
@@ -260,7 +289,13 @@ V86.prototype.continue_init = async function(emulator, options)
     settings.virtio_console = !!options.virtio_console;
 
     const relay_url = options.network_relay_url || options.net_device && options.net_device.relay_url;
-    if(relay_url)
+    if(options.network_adapter)
+    {
+        // The host's own adapter: a function that takes the bus and returns an object with a
+        // destroy method (see fake_network.js for the building blocks)
+        this.network_adapter = options.network_adapter(this.bus);
+    }
+    else if(relay_url)
     {
         // TODO: remove bus, use direct calls instead
         if(relay_url === "fetch")
@@ -420,6 +455,12 @@ V86.prototype.continue_init = async function(emulator, options)
             case "fs9p_json":
                 settings.fs9p_json = buffer;
                 break;
+            case "ahci0":
+            case "ahci1":
+            case "ahci2":
+            case "ahci3":
+                settings.ahci_disks[+name[4]] = buffer;
+                break;
             default:
                 dbg_assert(false, name);
         }
@@ -492,6 +533,10 @@ V86.prototype.continue_init = async function(emulator, options)
     add_file("bzimage", options.bzimage);
     add_file("initrd", options.initrd);
 
+    // SATA disks on an AHCI controller, one per port
+    settings.ahci_disks = [];
+    (options.ahci || []).forEach((disk, port) => add_file("ahci" + port, disk));
+
     if(options.filesystem && options.filesystem.handle9p)
     {
         settings.handle9p = options.filesystem.handle9p;
@@ -542,11 +587,7 @@ V86.prototype.continue_init = async function(emulator, options)
     {
         if(index === total)
         {
-            // Use a microtask (Promise) instead of a macrotask (setTimeout)
-            // so that the done callback fires reliably in environments where
-            // macrotask scheduling is unreliable after the handler returns,
-            // such as Cloudflare Workers.
-            Promise.resolve().then(done.bind(this));
+            setTimeout(done.bind(this), 0);
             return;
         }
 
@@ -1613,23 +1654,6 @@ function FileNotFoundError(message)
 FileNotFoundError.prototype = Error.prototype;
 
 /* global module, self */
-
-// Expose V86.microtick as a forwarding property to v86.microtick so that
-// consumers using the public V86 export can override the clock source before
-// calling `new V86(...)`.  This is necessary for environments like Cloudflare
-// Workers where performance.now() is frozen during synchronous execution
-// (Spectre mitigation) and callers need to supply a custom time source.
-//
-// Usage:
-//   import { V86 } from "./libv86.mjs";
-//   V86.microtick = () => Date.now();   // or any custom clock
-//   const emulator = new V86({ ... });
-Object.defineProperty(V86, "microtick", {
-    get: function() { return v86.microtick; },
-    set: function(fn) { v86.microtick = fn; },
-    enumerable: true,
-    configurable: true,
-});
 
 if(typeof module !== "undefined" && typeof module.exports !== "undefined")
 {

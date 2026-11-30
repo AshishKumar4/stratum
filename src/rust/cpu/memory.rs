@@ -35,17 +35,13 @@ pub fn allocate_memory(size: u32) -> u32 {
         dbg_assert!(mem8.is_null());
     };
     dbg_log!("Allocate memory size={}m", size >> 20);
-    let layout = alloc::Layout::from_size_align(size as usize, 0x1000).unwrap();
-    let ptr = unsafe { alloc::alloc(layout) as u32 };
+    // Slots of the RAM pool start out zeroed (see ram.rs)
+    let layout = alloc::Layout::from_size_align(size as usize, 0x10000).unwrap();
+    let ptr = unsafe { alloc::alloc_zeroed(layout) as u32 };
     unsafe {
         mem8 = ptr as *mut u8;
     };
     ptr
-}
-
-#[no_mangle]
-pub unsafe fn zero_memory(addr: u32, size: u32) {
-    ptr::write_bytes(mem8.offset(addr as isize), 0, size as usize);
 }
 
 #[allow(non_upper_case_globals)]
@@ -72,6 +68,8 @@ pub fn svga_allocate_memory(size: u32) -> u32 {
     ptr as u32
 }
 
+/// The address is not RAM. Host addresses of RAM are below the pool size; addresses that
+/// ram::host leaves unconverted (devices, unmapped space) are at or above it.
 #[no_mangle]
 pub fn in_mapped_range(addr: u32) -> bool {
     return addr >= 0xA0000 && addr < 0xC0000 || addr >= unsafe { *memory_size };
@@ -94,7 +92,6 @@ pub fn in_apic_or_ioapic_mmio_range(addr: u32) -> bool {
     in_apic_mmio_range(addr) || in_ioapic_mmio_range(addr)
 }
 
-#[no_mangle]
 pub fn read8(addr: u32) -> i32 {
     if in_mapped_range(addr) {
         if in_svga_lfb(addr) {
@@ -116,7 +113,6 @@ pub fn read8(addr: u32) -> i32 {
 }
 pub fn read8_no_mmap_check(addr: u32) -> i32 { unsafe { *mem8.offset(addr as isize) as i32 } }
 
-#[no_mangle]
 pub fn read16(addr: u32) -> i32 {
     if in_mapped_range(addr) {
         if in_svga_lfb(addr) {
@@ -137,7 +133,6 @@ pub fn read16_no_mmap_check(addr: u32) -> i32 {
     unsafe { ptr::read_unaligned(mem8.offset(addr as isize) as *const u16) as i32 }
 }
 
-#[no_mangle]
 pub fn read32s(addr: u32) -> i32 {
     if in_mapped_range(addr) {
         if in_svga_lfb(addr) {
@@ -198,7 +193,6 @@ pub unsafe fn read128(addr: u32) -> reg128 {
     }
 }
 
-#[no_mangle]
 pub unsafe fn write8(addr: u32, value: i32) {
     if in_mapped_range(addr) {
         mmap_write8(addr, value & 0xFF);
@@ -213,7 +207,6 @@ pub unsafe fn write8_no_mmap_or_dirty_check(addr: u32, value: i32) {
     *mem8.offset(addr as isize) = value as u8
 }
 
-#[no_mangle]
 pub unsafe fn write16(addr: u32, value: i32) {
     if in_mapped_range(addr) {
         mmap_write16(addr, value & 0xFFFF);
@@ -227,7 +220,6 @@ pub unsafe fn write16_no_mmap_or_dirty_check(addr: u32, value: i32) {
     ptr::write_unaligned(mem8.offset(addr as isize) as *mut u16, value as u16)
 }
 
-#[no_mangle]
 pub unsafe fn write32(addr: u32, value: i32) {
     if in_mapped_range(addr) {
         mmap_write32(addr, value);

@@ -438,7 +438,8 @@ VGAScreen.prototype.get_state = function()
     state[36] = this.port_3DA_value;
     state[37] = this.dispi_index;
     state[38] = this.dispi_enable_value;
-    state[39] = this.svga_memory;
+    // A host with a memory store saves video memory there (see CPU.prototype.video_memory_save_changed)
+    state[39] = this.cpu.ram_store ? undefined : this.svga_memory;
     // this.graphical_mode_is_linear
     state[41] = this.attribute_controller_index;
     state[42] = this.offset_register;
@@ -509,7 +510,7 @@ VGAScreen.prototype.set_state = function(state)
     this.port_3DA_value = state[36];
     this.dispi_index = state[37];
     this.dispi_enable_value = state[38];
-    this.svga_memory.set(state[39]);
+    state[39] && this.svga_memory.set(state[39]);
     // state[40];
     this.attribute_controller_index = state[41];
     this.offset_register = state[42];
@@ -2205,6 +2206,7 @@ VGAScreen.prototype.port1CF_write = function(value)
                 if(this.svga_enabled && (value & 0x80) === 0)
                 {
                     this.svga_memory.fill(0);
+                    this.cpu.video_memory_mark_unsaved();
                 }
             }
             break;

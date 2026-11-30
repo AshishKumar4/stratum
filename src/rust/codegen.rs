@@ -78,6 +78,15 @@ pub fn gen_set_eip_low_bits_and_jump_rel32(builder: &mut WasmBuilder, low_bits: 
     builder.store_aligned_i32(0);
 }
 
+/// Second argument of the slow paths: the lower bits of eip and the index of this module
+pub fn gen_packed_eip_and_wasm_table_index(ctx: &mut JitContext) {
+    ctx.builder
+        .const_i32(ctx.start_of_current_instruction as i32 & 0xFFF);
+    ctx.builder
+        .get_local(&ctx.builder.arg_local_wasm_table_index_shl16.unsafe_clone());
+    ctx.builder.or_i32();
+}
+
 pub fn gen_page_switch_check(
     ctx: &mut JitContext,
     next_block_addr: u32,
@@ -405,10 +414,7 @@ pub fn gen_writable_or_pagefault(ctx: &mut JitContext, address_local: &WasmLocal
     ctx.builder.get_local(address_local);
     ctx.builder.const_i32(size);
     // packed lower bits of eip and wasm table index
-    ctx.builder.const_i32(
-        ctx.start_of_current_instruction as i32 & 0xFFF
-            | (ctx.wasm_table_index.to_u16() as i32) << 16,
-    );
+    gen_packed_eip_and_wasm_table_index(ctx);
     ctx.builder.call_fn3_ret("writable_or_pagefault_jit");
     if cfg!(feature = "profiler") {
         ctx.builder.if_void();
@@ -910,10 +916,7 @@ fn gen_safe_write(
     }
 
     // packed lower bits of eip and wasm table index
-    ctx.builder.const_i32(
-        ctx.start_of_current_instruction as i32 & 0xFFF
-            | (ctx.wasm_table_index.to_u16() as i32) << 16,
-    );
+    gen_packed_eip_and_wasm_table_index(ctx);
 
     match bits {
         BitSize::BYTE => {
@@ -1057,10 +1060,7 @@ pub fn gen_safe_read_write(
     ctx.builder.get_local(&address_local);
 
     // packed lower bits of eip and wasm table index
-    ctx.builder.const_i32(
-        ctx.start_of_current_instruction as i32 & 0xFFF
-            | (ctx.wasm_table_index.to_u16() as i32) << 16,
-    );
+    gen_packed_eip_and_wasm_table_index(ctx);
 
     match bits {
         BitSize::BYTE => {
@@ -1149,10 +1149,7 @@ pub fn gen_safe_read_write(
         }
 
         // packed lower bits of eip and wasm table index
-        ctx.builder.const_i32(
-            ctx.start_of_current_instruction as i32 & 0xFFF
-                | (ctx.wasm_table_index.to_u16() as i32) << 16,
-        );
+        gen_packed_eip_and_wasm_table_index(ctx);
 
         match bits {
             BitSize::BYTE => {

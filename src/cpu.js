@@ -30,7 +30,6 @@ import { read_elf } from "./elf.js";
 
 import { FloppyController } from "./floppy.js";
 import { IDEController } from "./ide.js";
-import { register_lapic_mmio } from "./lapic_stub.js";
 import { AHCIController } from "./ahci.js";
 import { VirtioNet } from "./virtio_net.js";
 import { VGAScreen } from "./vga.js";
@@ -60,6 +59,17 @@ import { BusConnector } from "./bus.js";
 // https://www-ssl.intel.com/content/www/us/en/processors/architectures-software-developer-manuals.html
 // http://ref.x86asm.net/geek32.html
 
+// Guest RAM is paged in extents of this size (see src/rust/cpu/ram.rs)
+const RAM_EXTENT_SIZE = 0x10000;
+const RAM_PINNED_EXTENTS = 0x100000 / RAM_EXTENT_SIZE;
+// Guest RAM ends below the PCI memory window, which starts with the VGA framebuffer at 0xE0000000
+const RAM_SIZE_MAX = 0xE0000000;
+
+// Results of codegen_finalize (see src/rust/jit.rs)
+const FINALIZE_PENDING = 0;
+const FINALIZE_DONE = 1;
+const FINALIZE_UNAVAILABLE = 2;
+
 const DUMP_GENERATED_WASM = false;
 const DUMP_UNCOMPILED_ASSEMBLY = false;
 
@@ -75,9 +85,14 @@ export function CPU(bus, wm, stop_idling)
 
     this.wasm_memory = memory;
 
+    // Size of the RAM pool in wasm memory. The guest sees guest_memory_size bytes, which is
+    // larger when RAM is paged.
     this.memory_size = view(Uint32Array, memory, 812, 1);
-    this.wasm_logical_memory_size = view(Uint32Array, memory, 1132, 1);
+    this.guest_memory_size = 0;
 
+    // The RAM pool, indexed by host address. Only the first megabyte is at its guest address
+    // unconditionally; everything else goes through read_blob, write_blob and the read/write
+    // functions, which take guest physical addresses.
     this.mem8 = new Uint8Array(0);
     this.mem32s = new Int32Array(this.mem8.buffer);
 
@@ -296,179 +311,221 @@ CPU.prototype.mmap_write128 = function(addr, value0, value1, value2, value3)
 };
 
 /**
- * Demand-paging WASM import handler — called from do_page_walk when GPA >= PAGED_THRESHOLD.
+ * Call f(host, done, count) for each piece of the guest physical range that lies in one RAM
+ * extent. host is an index into mem8, valid until f returns. Pieces that are not RAM (device
+ * memory, unmapped space) are skipped.
  *
- * Delegates to this._swap_page_in_hook if installed (set by do86/linux-vm.ts after
- * emulator-loaded fires via SqlPageStore.swapPageIn).  Returns the WASM byte offset of the
- * hot frame that now holds the 4KB page, or -1 if demand-paging is not active.
- *
- * @param {number} gpa          Guest physical address (page-aligned, >= PAGED_THRESHOLD)
- * @param {number} for_writing  Non-zero when TLB entry is for a write access; page is
- *                              immediately marked dirty so eviction flushes it correctly.
- * @returns {number}            WASM byte offset of hot frame, or -1
+ * @param {number} addr
+ * @param {number} length
+ * @param {boolean} for_writing
+ * @param {function(number, number, number)} f
  */
-CPU.prototype.swap_page_in = function(gpa, for_writing)
+CPU.prototype.for_each_ram_piece = function(addr, length, for_writing, f)
 {
-    if(this._swap_page_in_hook)
+    for(let done = 0; done < length;)
     {
-        return this._swap_page_in_hook(gpa, for_writing) | 0;
-    }
-    return -1;
-};
+        const piece_addr = (addr + done) >>> 0;
+        const count = Math.min(length - done, RAM_EXTENT_SIZE - (piece_addr & RAM_EXTENT_SIZE - 1));
+        const host = this.ram_host(piece_addr, for_writing) >>> 0;
 
-/**
- * Resolve a guest physical address to a WASM byte offset suitable for
- * cpu.mem8[] access.  Used by AHCI DMA and other device code that needs
- * to read/write guest physical memory outside the x86 instruction path.
- *
- * For GPAs within the WASM allocation (< memory_size), returns the GPA
- * unchanged — it's directly addressable in mem8[].
- *
- * For GPAs in the demand-paged range [PAGED_THRESHOLD, logical_memory_size),
- * checks the WASM pool_lookup (hot pool hit) and falls back to swap_page_in
- * (cold miss → load from SQLite) to get the WASM frame offset.
- *
- * Returns -1 if the GPA cannot be resolved (MMIO range or error).
- *
- * @param {number} gpa  Guest physical address
- * @returns {number}    WASM byte offset into mem8[], or -1
- */
-CPU.prototype.resolveGPA = function(gpa)
-{
-    const page_gpa = gpa & ~0xFFF;
-    const page_off = gpa & 0xFFF;
-
-    // Within WASM allocation — directly addressable
-    if(page_gpa < this.memory_size[0])
-    {
-        return gpa;
-    }
-
-    // Try WASM pool_lookup (fast path, no FFI for warm hits)
-    if(this.pool_lookup)
-    {
-        const frame = this.pool_lookup(page_gpa);
-        if(frame > 0)
+        if(!this.in_mapped_range(host))
         {
-            return frame + page_off;
+            f(host, done, count);
         }
-    }
-
-    // Cold miss — swap page in from SQLite via JS hook
-    const frame = this.swap_page_in(page_gpa, 0);
-    if(frame > 0)
-    {
-        return frame + page_off;
-    }
-
-    // Cannot resolve (MMIO range or demand paging not active)
-    return -1;
-};
-
-/**
- * Read a contiguous region of guest physical memory into a new Uint8Array,
- * correctly handling demand-paged pages.  Used by AHCI DMA.
- *
- * @param {number} gpa   Guest physical start address
- * @param {number} size  Number of bytes to read
- * @returns {Uint8Array} Copy of the data (may span multiple pages)
- */
-CPU.prototype.dma_read = function(gpa, size)
-{
-    const result = new Uint8Array(size);
-    let pos = 0;
-    while(pos < size)
-    {
-        const page_offset = (gpa + pos) & 0xFFF;
-        const chunk = Math.min(size - pos, 0x1000 - page_offset);
-        const resolved = this.resolveGPA(gpa + pos);
-        if(resolved >= 0 && resolved + chunk <= this.mem8.length)
-        {
-            result.set(this.mem8.subarray(resolved, resolved + chunk), pos);
-        }
-        // else: unresolvable — leave as zeros
-        pos += chunk;
-    }
-    return result;
-};
-
-/**
- * Write a contiguous region to guest physical memory,
- * correctly handling demand-paged pages.  Used by AHCI DMA.
- *
- * @param {number} gpa    Guest physical start address
- * @param {Uint8Array} data  Data to write
- * @param {number} [size]    Optional size (defaults to data.length)
- */
-CPU.prototype.dma_write = function(gpa, data, size)
-{
-    if(size === undefined) size = data.length;
-    let pos = 0;
-    while(pos < size)
-    {
-        const page_offset = (gpa + pos) & 0xFFF;
-        const chunk = Math.min(size - pos, 0x1000 - page_offset);
-        // swap_page_in with for_writing=1 so the frame is marked dirty
-        const page_gpa = (gpa + pos) & ~0xFFF;
-        let resolved;
-        if(page_gpa < this.memory_size[0])
-        {
-            resolved = gpa + pos;
-        }
-        else
-        {
-            // Need to ensure the page is in the pool and marked dirty
-            if(this.pool_lookup)
-            {
-                const frame = this.pool_lookup(page_gpa);
-                if(frame > 0)
-                {
-                    resolved = frame + page_offset;
-                }
-            }
-            if(resolved === undefined)
-            {
-                const frame = this.swap_page_in(page_gpa, 1); // for_writing=1
-                if(frame > 0)
-                {
-                    resolved = frame + page_offset;
-                }
-            }
-        }
-        if(resolved !== undefined && resolved >= 0 && resolved + chunk <= this.mem8.length)
-        {
-            this.mem8.set(data.subarray(pos, pos + chunk), resolved);
-        }
-        pos += chunk;
+        done += count;
     }
 };
 
 /**
  * @param {Array.<number>|Uint8Array} blob
- * @param {number} offset
+ * @param {number} addr Guest physical address
  */
-CPU.prototype.write_blob = function(blob, offset)
+CPU.prototype.write_blob = function(blob, addr)
 {
     dbg_assert(blob && blob.length >= 0);
 
-    if(blob.length)
+    this.for_each_ram_piece(addr, blob.length, true, (host, done, count) =>
     {
-        dbg_assert(!this.in_mapped_range(offset));
-        dbg_assert(!this.in_mapped_range(offset + blob.length - 1));
+        this.jit_dirty_cache(host, host + count);
+        this.mem8.set(count === blob.length ? blob : blob.slice(done, done + count), host);
+    });
+};
 
-        this.jit_dirty_cache(offset, offset + blob.length);
-        this.mem8.set(blob, offset);
+/**
+ * @param {number} addr Guest physical address
+ * @param {number} length
+ * @return {Uint8Array} A copy. Parts that are not RAM read as zero.
+ */
+CPU.prototype.read_blob = function(addr, length)
+{
+    const blob = new Uint8Array(length);
+
+    this.for_each_ram_piece(addr, length, false, (host, done, count) =>
+    {
+        blob.set(this.mem8.subarray(host, host + count), done);
+    });
+
+    return blob;
+};
+
+/**
+ * @param {number} addr Guest physical address
+ * @param {number} length
+ */
+CPU.prototype.zero_memory = function(addr, length)
+{
+    this.for_each_ram_piece(addr, length, true, (host, done, count) =>
+    {
+        this.jit_dirty_cache(host, host + count);
+        this.mem8.fill(0, host, host + count);
+    });
+};
+
+/**
+ * Save the guest RAM that changed since the last call: store(extent, bytes) for each extent,
+ * where bytes is valid until store returns. At most max_extents are saved per call; the
+ * return value is false when more remain. The first megabyte is not included (see
+ * ram_save_low).
+ *
+ * @param {function(number, Uint8Array)} store
+ * @param {number} max_extents
+ * @return {boolean}
+ */
+CPU.prototype.ram_save_changed = function(store, max_extents)
+{
+    for(let saved = 0; saved < max_extents;)
+    {
+        const count = this.ram_take_dirty();
+        if(count === 0)
+        {
+            return true;
+        }
+
+        const list = new Uint32Array(this.wasm_memory.buffer, this.ram_dirty_list(), 2 * count);
+        for(let i = 0; i < count; i++)
+        {
+            store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_EXTENT_SIZE));
+        }
+        saved += count;
+    }
+    return false;
+};
+
+/**
+ * Save the first megabyte, which devices and the BIOS write without bookkeeping.
+ *
+ * @param {function(number, Uint8Array)} store
+ */
+CPU.prototype.ram_save_low = function(store)
+{
+    for(let extent = 0; extent < RAM_PINNED_EXTENTS; extent++)
+    {
+        const host = extent * RAM_EXTENT_SIZE;
+        if(!this.in_mapped_range(host))
+        {
+            store(extent, this.mem8.subarray(host, host + RAM_EXTENT_SIZE));
+        }
     }
 };
 
-CPU.prototype.read_blob = function(offset, length)
+/**
+ * Take guest RAM from the store: the listed extents are loaded when the guest first touches
+ * them (the first megabyte now), every other extent reads as zero.
+ *
+ * @param {Iterable<number>} stored_extents
+ */
+CPU.prototype.ram_restore_from_store = function(stored_extents)
 {
-    if(length)
+    const bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 0x10000 >> 3);
+    bitmap.fill(0);
+    for(const extent of stored_extents)
     {
-        dbg_assert(!this.in_mapped_range(offset));
-        dbg_assert(!this.in_mapped_range(offset + length - 1));
+        bitmap[extent >> 3] |= 1 << (extent & 7);
     }
-    return this.mem8.subarray(offset, offset + length);
+    this.ram_restore();
+    this.jit_clear_all_funcs();
+};
+
+/**
+ * One 16-bit word per 64 KiB of video memory: its pages that were written since the bits were
+ * last cleared.
+ *
+ * @return {Uint16Array}
+ */
+CPU.prototype.video_memory_unsaved = function()
+{
+    return new Uint16Array(this.wasm_memory.buffer, this.svga_unsaved_bitmap(),
+        this.devices.vga.vga_memory_size / RAM_EXTENT_SIZE);
+};
+
+CPU.prototype.video_memory_mark_unsaved = function()
+{
+    this.video_memory_unsaved().fill(0xFFFF);
+};
+
+/**
+ * Save the video memory that changed since the last call: store(chunk, bytes) for each 64 KiB
+ * chunk, where bytes is valid until store returns.
+ *
+ * @param {function(number, Uint8Array)} store
+ */
+CPU.prototype.video_memory_save_changed = function(store)
+{
+    const unsaved = this.video_memory_unsaved();
+    const memory = this.devices.vga.svga_memory;
+
+    for(let chunk = 0; chunk < unsaved.length; chunk++)
+    {
+        if(unsaved[chunk])
+        {
+            unsaved[chunk] = 0;
+            store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE));
+        }
+    }
+};
+
+/**
+ * Take video memory from the store: load(chunk, into) fills a 64 KiB chunk and returns true, or
+ * returns false for a chunk that the store does not have (it reads as zero).
+ *
+ * @param {function(number, Uint8Array): boolean} load
+ */
+CPU.prototype.video_memory_restore = function(load)
+{
+    const unsaved = this.video_memory_unsaved();
+    const memory = this.devices.vga.svga_memory;
+
+    for(let chunk = 0; chunk < unsaved.length; chunk++)
+    {
+        const into = memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE);
+        if(!load(chunk, into))
+        {
+            into.fill(0);
+        }
+        unsaved[chunk] = 0;
+    }
+    this.svga_mark_dirty();
+};
+
+/**
+ * @return {{ pool_extents: number, free_extents: number, dirty_extents: number, loads: number,
+ *            zero_fills: number, evictions: number, evictions_written: number,
+ *            restarts: number, tlb_flushes: number }}
+ */
+CPU.prototype.ram_get_stats = function()
+{
+    const stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 9);
+    return {
+        pool_extents: stats[0],
+        free_extents: stats[1],
+        dirty_extents: stats[2],
+        loads: stats[3],
+        zero_fills: stats[4],
+        evictions: stats[5],
+        evictions_written: stats[6],
+        restarts: stats[7],
+        tlb_flushes: stats[8],
+    };
 };
 
 CPU.prototype.clear_opstats = function()
@@ -520,12 +577,14 @@ CPU.prototype.wasm_patch = function()
 
     this.set_jit_config = get_import("set_jit_config");
 
-    this.read8 = get_import("read8");
-    this.read16 = get_import("read16");
-    this.read32s = get_import("read32s");
-    this.write8 = get_import("write8");
-    this.write16 = get_import("write16");
-    this.write32 = get_import("write32");
+    // These take guest physical addresses
+    this.read8 = get_import("guest_read8");
+    this.read16 = get_import("guest_read16");
+    this.read32s = get_import("guest_read32s");
+    this.write8 = get_import("guest_write8");
+    this.write16 = get_import("guest_write16");
+    this.write32 = get_import("guest_write32");
+    // Takes a host address (see for_each_ram_piece)
     this.in_mapped_range = get_import("in_mapped_range");
 
     // used by nasmtests
@@ -552,6 +611,10 @@ CPU.prototype.wasm_patch = function()
 
     this.apic_timer = get_import("apic_timer");
 
+    this.smp_init = get_import("smp_init");
+    this.smp_state_addr = get_import("smp_state_addr");
+    this.smp_state_size = get_import("smp_state_size");
+
     if(DEBUG)
     {
         this.jit_force_generate_unsafe = get_optional_import("jit_force_generate_unsafe");
@@ -560,10 +623,18 @@ CPU.prototype.wasm_patch = function()
     this.jit_clear_cache = get_import("jit_clear_cache_js");
     this.jit_dirty_cache = get_import("jit_dirty_cache");
     this.codegen_finalize_finished = get_import("codegen_finalize_finished");
+    this.jit_unit_description = get_import("jit_unit_description");
 
     this.allocate_memory = get_import("allocate_memory");
-    this.zero_memory = get_import("zero_memory");
     this.is_memory_zeroed = get_import("is_memory_zeroed");
+
+    this.ram_init = get_import("ram_init");
+    this.ram_host = get_import("ram_host");
+    this.ram_restore = get_import("ram_restore");
+    this.ram_stored_bitmap = get_import("ram_stored_bitmap");
+    this.ram_take_dirty = get_import("ram_take_dirty");
+    this.ram_dirty_list = get_import("ram_dirty_list");
+    this.ram_stats = get_import("ram_stats");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");
@@ -571,6 +642,7 @@ CPU.prototype.wasm_patch = function()
     this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp");
     this.svga_palette_get_ptr = get_import("svga_palette_get_ptr");
     this.svga_mark_dirty = get_import("svga_mark_dirty");
+    this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap");
 
     this.get_pic_addr_master = get_import("get_pic_addr_master");
     this.get_pic_addr_slave = get_import("get_pic_addr_slave");
@@ -582,22 +654,6 @@ CPU.prototype.wasm_patch = function()
     this.zstd_free_ctx = get_import("zstd_free_ctx");
     this.zstd_read = get_import("zstd_read");
     this.zstd_read_free = get_import("zstd_read_free");
-
-    // SMP/APIC extensions (optional — present only when built with SMP modules)
-    // Demand-paging pool exports (used by AHCI DMA resolver)
-    this.pool_lookup       = get_optional_import("pool_lookup");
-
-    this.smp_init          = get_optional_import("smp_init");
-    this.smp_cpu_loop      = get_optional_import("smp_cpu_loop");
-    this.smp_is_enabled    = get_optional_import("smp_is_enabled");
-    this.smp_cpu_count     = get_optional_import("smp_cpu_count");
-    this.smp_start_ap      = get_optional_import("smp_start_ap");
-    this.apic_mmio_read    = get_optional_import("apic_mmio_read");
-    this.apic_mmio_write   = get_optional_import("apic_mmio_write");
-    this.ioapic_mmio_read  = get_optional_import("ioapic_mmio_read");
-    this.ioapic_mmio_write = get_optional_import("ioapic_mmio_write");
-    this.ioapic_set_irq    = get_optional_import("ioapic_set_irq");
-    this.set_current_cpu_id = get_optional_import("set_current_cpu_id");
 };
 
 CPU.prototype.jit_force_generate = function(addr)
@@ -631,7 +687,7 @@ CPU.prototype.get_state = function()
 {
     var state = [];
 
-    state[0] = this.memory_size[0];
+    state[0] = this.guest_memory_size;
     state[1] = new Uint8Array([...this.segment_is_null, ...this.segment_access_bytes]);
     state[2] = this.segment_offsets;
     state[3] = this.segment_limits;
@@ -722,9 +778,12 @@ CPU.prototype.get_state = function()
     state[74] = this.fpu_dp_selector[0];
     state[75] = this.fpu_opcode[0];
 
-    const { packed_memory, bitmap } = this.pack_memory();
-    state[77] = packed_memory;
-    state[78] = new Uint8Array(bitmap.get_buffer());
+    if(!this.ram_store)
+    {
+        const { packed_memory, bitmap } = this.pack_memory();
+        state[77] = packed_memory;
+        state[78] = new Uint8Array(bitmap.get_buffer());
+    }
 
     state[79] = this.devices.uart1;
     state[80] = this.devices.uart2;
@@ -733,10 +792,7 @@ CPU.prototype.get_state = function()
     state[83] = this.devices.virtio_net;
     state[84] = this.devices.virtio_balloon;
 
-     // state[85] new ide set above
-     state[86] = this.last_result;
-     state[87] = this.fpu_status_word;
-     state[88] = this.mxcsr;
+    // state[85] new ide set above
 
     state[86] = this.last_result;
     state[87] = this.fpu_status_word;
@@ -746,6 +802,11 @@ CPU.prototype.get_state = function()
     state[91] = this.devices.parallel1;
     state[92] = this.efer;
     state[93] = this.pat;
+    state[94] = this.devices.ahci;
+    if(this.cpu_count > 1)
+    {
+        state[95] = this.get_state_smp();
+    }
 
     return state;
 };
@@ -796,6 +857,27 @@ CPU.prototype.get_state_apic = function()
     return new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr(), APIC_STRUCT_SIZE);
 };
 
+/**
+ * The cpus that do not execute at the moment and the local APICs of all but the first cpu (see
+ * src/rust/cpu/smp.rs)
+ */
+CPU.prototype.get_state_smp = function()
+{
+    const APIC_STRUCT_SIZE = 4 * 46; // keep in sync with apic.rs
+    return [
+        new Uint8Array(this.wasm_memory.buffer, this.smp_state_addr(), this.smp_state_size()),
+        new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr() + APIC_STRUCT_SIZE,
+            (this.cpu_count - 1) * APIC_STRUCT_SIZE),
+    ];
+};
+
+CPU.prototype.set_state_smp = function(state)
+{
+    const APIC_STRUCT_SIZE = 4 * 46; // keep in sync with apic.rs
+    new Uint8Array(this.wasm_memory.buffer, this.smp_state_addr(), this.smp_state_size()).set(state[0]);
+    new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr() + APIC_STRUCT_SIZE, state[1].length).set(state[1]);
+};
+
 CPU.prototype.get_state_ioapic = function()
 {
     const IOAPIC_STRUCT_SIZE = 4 * 52; // keep in sync with ioapic.rs
@@ -804,11 +886,9 @@ CPU.prototype.get_state_ioapic = function()
 
 CPU.prototype.set_state = function(state)
 {
-    this.memory_size[0] = state[0];
-
-    if(this.mem8.length !== this.memory_size[0])
+    if(this.guest_memory_size !== state[0])
     {
-        console.warn("Note: Memory size mismatch. we=" + this.mem8.length + " state=" + this.memory_size[0]);
+        throw new Error("Memory size mismatch. we=" + this.guest_memory_size + " state=" + state[0]);
     }
 
     if(state[1].length === 8)
@@ -919,6 +999,8 @@ CPU.prototype.set_state = function(state)
     this.devices.vmware && state[89] && this.devices.vmware.set_state(state[89]);
     this.devices.parallel0 && state[90] && this.devices.parallel0.set_state(state[90]);
     this.devices.parallel1 && state[91] && this.devices.parallel1.set_state(state[91]);
+    this.devices.ahci && state[94] && this.devices.ahci.set_state(state[94]);
+    state[95] && this.set_state_smp(state[95]);
 
     this.fw_value = state[62];
 
@@ -942,9 +1024,12 @@ CPU.prototype.set_state = function(state)
     if(state[87] !== undefined) this.fpu_status_word = state[87];
     if(state[88] !== undefined) this.mxcsr = state[88];
 
-    const bitmap = new Bitmap(state[78].buffer);
-    const packed_memory = state[77];
-    this.unpack_memory(bitmap, packed_memory);
+    if(!this.ram_store)
+    {
+        const bitmap = new Bitmap(state[78].buffer);
+        const packed_memory = state[77];
+        this.unpack_memory(bitmap, packed_memory);
+    }
 
     this.update_state_flags();
 
@@ -1091,9 +1176,8 @@ CPU.prototype.pack_memory = function()
 
 CPU.prototype.unpack_memory = function(bitmap, packed_memory)
 {
-    // Skip blanket zero — WASM pages are zero-initialized by spec.
-    // Only write pages present in the bitmap. Untouched pages stay zero
-    // without committing physical memory (critical for DO 128MB limit).
+    this.mem8.fill(0);
+
     const page_count = this.memory_size[0] >> 12;
     let packed_page = 0;
 
@@ -1112,6 +1196,7 @@ CPU.prototype.unpack_memory = function(bitmap, packed_memory)
 CPU.prototype.reboot_internal = function()
 {
     this.reset_cpu();
+    this.smp_init(this.cpu_count);
 
     this.fw_value = [];
 
@@ -1140,35 +1225,49 @@ CPU.prototype.reset_memory = function()
     this.mem8.fill(0);
 };
 
-CPU.prototype.create_memory = function(size, minimum_size)
+/**
+ * @param {number} size What the guest sees
+ * @param {number} minimum_size
+ * @param {number|undefined} pool_size How much of it is kept in wasm memory. The rest is paged
+ *                                     through the RAM store.
+ */
+CPU.prototype.create_memory = function(size, minimum_size, pool_size)
 {
+    const round_up = n => Math.ceil(n / MMAP_BLOCK_SIZE) * MMAP_BLOCK_SIZE;
+
     if(size < minimum_size)
     {
         size = minimum_size;
         dbg_log("Rounding memory size up to " + size, LOG_CPU);
     }
-    else if((size | 0) < 0)
+    else if(size > RAM_SIZE_MAX)
     {
-        size = Math.pow(2, 31) - MMAP_BLOCK_SIZE;
+        size = RAM_SIZE_MAX;
         dbg_log("Rounding memory size down to " + size, LOG_CPU);
     }
 
-    size = ((size - 1) | (MMAP_BLOCK_SIZE - 1)) + 1 | 0;
-    dbg_assert((size | 0) > 0);
-    dbg_assert((size & MMAP_BLOCK_SIZE - 1) === 0);
+    size = round_up(size);
+    pool_size = Math.min(size, round_up(pool_size || size));
+
+    if(pool_size < size && !this.ram_store)
+    {
+        throw new Error("A memory pool smaller than the memory needs a RAM store");
+    }
+    if(pool_size >= 0x80000000)
+    {
+        throw new Error("Memory of 2 GB or more needs a smaller memory pool");
+    }
 
     console.assert(this.memory_size[0] === 0, "Expected uninitialised memory");
 
-    // memory_size[0] is the WASM allocation size.  It stays at the original
-    // 'size' (e.g. 64 MB).  The Rust in_mapped_range() now uses
-    // logical_memory_size as the RAM/MMIO boundary, so addresses in
-    // [memory_size, logical_memory_size) are demand-paged RAM, not MMIO.
-    this.memory_size[0] = size;
+    this.guest_memory_size = size;
+    this.memory_size[0] = pool_size;
 
-    const memory_offset = this.allocate_memory(size);
+    const memory_offset = this.allocate_memory(pool_size);
+    this.ram_init(size / RAM_EXTENT_SIZE, pool_size / RAM_EXTENT_SIZE);
 
-    this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, size);
-    this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, size >> 2);
+    this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size);
+    this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
 };
 
 /**
@@ -1176,9 +1275,13 @@ CPU.prototype.create_memory = function(size, minimum_size)
  */
 CPU.prototype.init = function(settings, device_bus)
 {
+    this.ram_store = settings.ram_store;
+    this.jit_modules = settings.jit_modules;
+
     this.create_memory(
         settings.memory_size || 64 * 1024 * 1024,
         settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024,
+        settings.memory_pool_size,
     );
 
     if(settings.disable_jit)
@@ -1190,69 +1293,12 @@ CPU.prototype.init = function(settings, device_bus)
 
     this.acpi_enabled[0] = +settings.acpi;
 
-    // Store logical_memory_size for CMOS/FW_CFG reporting AND write it into
-    // the WASM global so Rust in_mapped_range() and do_page_walk() use it as
-    // the RAM/MMIO boundary for demand paging.
-    this._logical_memory_size = settings.logical_memory_size || this.memory_size[0];
-    this.wasm_logical_memory_size[0] = this._logical_memory_size;
-
     this.reset_cpu();
 
-    // Initialise SMP/APIC if the WASM was built with the SMP extension modules.
-    // cpu_count defaults to 1 (BSP only); set settings.cpu_count > 1 to enable SMP.
-    if(this.smp_init)
-    {
-        const cpu_count = (settings.cpu_count | 0) || 1;
-        this.smp_init(cpu_count);
-        dbg_log("SMP initialised: " + cpu_count + " CPU(s)");
-    }
+    this.cpu_count = settings.cpu_count || 1;
+    this.smp_init(this.cpu_count);
 
     var io = new IO(this);
-
-    // Register LAPIC MMIO region (0xFEE00000, one MMAP_BLOCK_SIZE = 128KB) when the APIC
-    // extension is present.  Without this, guest writes to LAPIC registers crash the
-    // emulator with "undefined is not a function" because no MMIO handler is mapped there.
-    // mmap_register requires addr/size aligned to MMAP_BLOCK_SIZE (0x20000 = 128KB).
-    if(this.apic_mmio_read && this.apic_mmio_write)
-    {
-        const apic_mmio_read  = this.apic_mmio_read;
-        const apic_mmio_write = this.apic_mmio_write;
-        io.mmap_register(
-            0xFEE00000, 0x20000,
-            // read8: byte reads from LAPIC — extract the relevant byte from the 32-bit reg
-            function(addr) { return apic_mmio_read(addr & ~3) >>> (8 * (addr & 3)) & 0xFF; },
-            // write8: not used for LAPIC (registers are 32-bit only), ignore
-            function(addr, value) {},
-            // read32: direct 32-bit access
-            function(addr) { return apic_mmio_read(addr) | 0; },
-            // write32: direct 32-bit access
-            function(addr, value) { apic_mmio_write(addr, value); }
-        );
-        dbg_log("LAPIC MMIO registered at 0xFEE00000");
-    }
-    else
-    {
-        // Fallback: pure-JS LAPIC stub that reads/writes directly into the Rust
-        // Apic struct in WASM linear memory.  The Rust apic_timer() + handle_irqs()
-        // path handles timer expiry and interrupt injection — we just bridge the
-        // MMIO gap so guest register writes actually reach the struct.
-        register_lapic_mmio(this, io);
-    }
-
-    // Register I/O APIC MMIO region (0xFEC00000, 128KB) when the IOAPIC extension is present.
-    if(this.ioapic_mmio_read && this.ioapic_mmio_write)
-    {
-        const ioapic_mmio_read  = this.ioapic_mmio_read;
-        const ioapic_mmio_write = this.ioapic_mmio_write;
-        io.mmap_register(
-            0xFEC00000, 0x20000,
-            function(addr) { return ioapic_mmio_read(addr & ~3) >>> (8 * (addr & 3)) & 0xFF; },
-            function(addr, value) {},
-            function(addr) { return ioapic_mmio_read(addr) | 0; },
-            function(addr, value) { ioapic_mmio_write(addr, value); }
-        );
-        dbg_log("I/O APIC MMIO registered at 0xFEC00000");
-    }
     this.io = io;
 
     this.bios.main = settings.bios;
@@ -1262,7 +1308,7 @@ CPU.prototype.init = function(settings, device_bus)
 
     if(settings.bzimage)
     {
-        const option_rom = load_kernel(this.mem8, settings.bzimage, settings.initrd, settings.cmdline || "");
+        const option_rom = load_kernel(this, settings.bzimage, settings.initrd, settings.cmdline || "");
 
         if(option_rom)
         {
@@ -1341,15 +1387,15 @@ CPU.prototype.init = function(settings, device_bus)
         }
         else if(value === FW_CFG_RAM_SIZE)
         {
-            this.fw_value = i64(this.memory_size[0], 0);
+            this.fw_value = i64(this.guest_memory_size, 0);
         }
         else if(value === FW_CFG_NB_CPUS)
         {
-            this.fw_value = i32(1);
+            this.fw_value = i32(this.cpu_count);
         }
         else if(value === FW_CFG_MAX_CPUS)
         {
-            this.fw_value = i32(1);
+            this.fw_value = i32(this.cpu_count);
         }
         else if(value === FW_CFG_BOOT_MENU)
         {
@@ -1462,15 +1508,12 @@ CPU.prototype.init = function(settings, device_bus)
         }
         ide_config[1][0] = { is_cdrom: true, buffer: settings.cdrom };
         this.devices.ide = new IDEController(this, device_bus, ide_config);
+
+        if(settings.ahci_disks && settings.ahci_disks.length)
+        {
+            this.devices.ahci = new AHCIController(this, settings.ahci_disks);
+        }
         this.devices.cdrom = this.devices.ide.secondary.master;
-        
-        // Initialize AHCI controller for modern disk interface.
-        // Pass disk options (ahci_disk_size, hda buffer) so init_default_disks
-        // can create the correct virtual disks.
-        this.devices.ahci = new AHCIController(this, device_bus, {
-            ahci_disk_size: settings.ahci_disk_size || 0,
-            hda: settings.ahci_hda || null,
-        });
 
         this.devices.pit = new PIT(this, device_bus);
 
@@ -1482,7 +1525,6 @@ CPU.prototype.init = function(settings, device_bus)
         {
             this.devices.virtio_net = new VirtioNet(this, device_bus, settings.preserve_mac_from_state_image, settings.net_device.mtu);
         }
-        // type: "none" — no network PCI device registered.  Guest sees no NIC.
 
         if(settings.fs9p)
         {
@@ -1562,6 +1604,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
     const MULTIBOOT_BOOTLOADER_MAGIC = 0x2BADB002;
     const MULTIBOOT_SEARCH_BYTES = 8192;
     const MULTIBOOT_INFO_STRUCT_LEN = 116;
+    const MULTIBOOT_INFO_MEMORY = 0x1;
     const MULTIBOOT_INFO_CMDLINE = 0x4;
     const MULTIBOOT_INFO_MODS = 0x8;
     const MULTIBOOT_INFO_MEM_MAP = 0x40;
@@ -1607,7 +1650,17 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
             // actually do the load and return the multiboot magic
             const multiboot_info_addr = 0x7C00;
             let multiboot_data = multiboot_info_addr + MULTIBOOT_INFO_STRUCT_LEN;
-            let info = 0;
+            let info = MULTIBOOT_INFO_MEMORY;
+
+            // The BIOS is done: its ACPI tables exist before the kernel looks at them
+            if(cpu.devices.acpi && !cpu.devices.acpi.dsdt_patched)
+            {
+                cpu.devices.acpi.dsdt_patched = cpu.devices.acpi.patch_dsdt_s5();
+            }
+
+            // mem_lower and mem_upper, in kilobytes
+            cpu.write32(multiboot_info_addr + 4, 640);
+            cpu.write32(multiboot_info_addr + 8, (cpu.guest_memory_size - 0x100000) >>> 10);
 
             // command line
             if(cmdline)
@@ -1623,18 +1676,6 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
                 multiboot_data += cmdline_utf8.length;
             }
 
-            // mem_lower / mem_upper (multiboot info offsets 4 and 8).
-            // Required for OSes that check available memory before parsing
-            // the full memory map.  Use logical_memory_size when demand-paging
-            // is active so the guest sees the full paged range.
-            {
-                const reported_mem = cpu._logical_memory_size || cpu.memory_size[0];
-                info |= 0x1; // MULTIBOOT_INFO_MEMORY
-                cpu.write32(multiboot_info_addr + 4, 640);  // mem_lower: 640 KB conventional
-                cpu.write32(multiboot_info_addr + 8,
-                    Math.max(0, (reported_mem - 1024 * 1024)) >> 10); // mem_upper: KB above 1MB
-            }
-
             // memory map
             if(flags & MULTIBOOT_HEADER_MEMORY_INFO)
             {
@@ -1643,25 +1684,13 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
                 cpu.write32(multiboot_info_addr + 44, 0);
                 cpu.write32(multiboot_info_addr + 48, multiboot_data);
 
-                // Use logical_memory_size when building the multiboot memory map.
-                // When demand-paging is active, memory_size (WASM allocation) is smaller
-                // than logical_memory_size (what the guest should see).  The mmap_read8
-                // array has catch-all handlers for addresses >= memory_size, so a raw
-                // scan would only report [0, memory_size) as RAM.  Instead, scan up to
-                // logical_memory_size so the guest sees the full demand-paged range.
-                const reported_size = cpu._logical_memory_size || cpu.memory_size[0];
-
+                // Create a memory map for the multiboot kernel
+                // does not exclude traditional bios exclusions
                 let start = 0;
                 let was_memory = false;
                 for(let addr = 0; addr < MMAP_MAX; addr += MMAP_BLOCK_SIZE)
                 {
-                    // A block is RAM if: (a) below reported_size AND no real device
-                    // handler, or (b) no mmap handler at all (within WASM allocation).
-                    // Blocks above reported_size with handlers are real MMIO devices.
-                    const has_handler = cpu.memory_map_read8[addr >>> MMAP_BLOCK_BITS] !== undefined;
-                    const is_ram = addr < reported_size && (!has_handler || addr >= cpu.memory_size[0]);
-
-                    if(was_memory && !is_ram)
+                    if(was_memory && cpu.memory_map_read8[addr >>> MMAP_BLOCK_BITS] !== undefined)
                     {
                         cpu.write32(multiboot_data, 20); // size
                         cpu.write32(multiboot_data + 4, start); //addr (64-bit)
@@ -1673,24 +1702,13 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
                         multiboot_mmap_count += 24;
                         was_memory = false;
                     }
-                    else if(!was_memory && is_ram)
+                    else if(!was_memory && cpu.memory_map_read8[addr >>> MMAP_BLOCK_BITS] === undefined)
                     {
                         start = addr;
                         was_memory = true;
                     }
                 }
-                // Flush trailing RAM region
-                if(was_memory)
-                {
-                    cpu.write32(multiboot_data, 20);
-                    cpu.write32(multiboot_data + 4, start);
-                    cpu.write32(multiboot_data + 8, 0);
-                    cpu.write32(multiboot_data + 12, reported_size - start);
-                    cpu.write32(multiboot_data + 16, 0);
-                    cpu.write32(multiboot_data + 20, 1);
-                    multiboot_data += 24;
-                    multiboot_mmap_count += 24;
-                }
+                dbg_assert (!was_memory, "top of 4GB shouldn't have memory");
                 cpu.write32(multiboot_info_addr + 44, multiboot_mmap_count);
             }
 
@@ -1753,7 +1771,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
 
                         dbg_assert(program.filesz <= program.memsz);
 
-                        if(program.paddr + program.memsz < cpu.memory_size[0])
+                        if(program.paddr + program.memsz < cpu.guest_memory_size)
                         {
                             if(program.filesz) // offset might be outside of buffer if filesz is 0
                             {
@@ -1822,7 +1840,7 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
                 cpu.write32(multiboot_data + 12, 0); // reserved
                 multiboot_data += 16;
 
-                dbg_assert(ramdisk_top < cpu.memory_size[0]);
+                dbg_assert(ramdisk_top < cpu.guest_memory_size);
 
                 cpu.write_blob(new Uint8Array(initrd), ramdisk_address);
             }
@@ -1943,15 +1961,10 @@ CPU.prototype.fill_cmos = function(rtc, settings)
     rtc.cmos_write(CMOS_MEM_BASE_LOW, 640 & 0xFF);
     rtc.cmos_write(CMOS_MEM_BASE_HIGH, 640 >> 8);
 
-    // Use logical_memory_size for BIOS/CMOS reporting so the guest OS sees the full
-    // logical address space (including demand-paged pages backed by SQLite).
-    // When demand-paging is disabled, _logical_memory_size === memory_size[0].
-    var reported_mem = this._logical_memory_size || this.memory_size[0];
-
     var memory_above_1m = 0; // in k
-    if(reported_mem >= 1024 * 1024)
+    if(this.guest_memory_size >= 1024 * 1024)
     {
-        memory_above_1m = (reported_mem - 1024 * 1024) >> 10;
+        memory_above_1m = (this.guest_memory_size - 1024 * 1024) >>> 10;
         memory_above_1m = Math.min(memory_above_1m, 0xFFFF);
     }
 
@@ -1961,9 +1974,9 @@ CPU.prototype.fill_cmos = function(rtc, settings)
     rtc.cmos_write(CMOS_MEM_EXTMEM_HIGH, memory_above_1m >> 8 & 0xFF);
 
     var memory_above_16m = 0; // in 64k blocks
-    if(reported_mem >= 16 * 1024 * 1024)
+    if(this.guest_memory_size >= 16 * 1024 * 1024)
     {
-        memory_above_16m = (reported_mem - 16 * 1024 * 1024) >> 16;
+        memory_above_16m = (this.guest_memory_size - 16 * 1024 * 1024) >>> 16;
         memory_above_16m = Math.min(memory_above_16m, 0xFFFF);
     }
     rtc.cmos_write(CMOS_MEM_EXTMEM2_LOW, memory_above_16m & 0xFF);
@@ -1976,7 +1989,8 @@ CPU.prototype.fill_cmos = function(rtc, settings)
 
     rtc.cmos_write(CMOS_EQUIPMENT_INFO, 0x2F);
 
-    rtc.cmos_write(CMOS_BIOS_SMP_COUNT, 0);
+    // SeaBIOS waits for this many cpus to answer its startup IPI
+    rtc.cmos_write(CMOS_BIOS_SMP_COUNT, this.cpu_count - 1);
 
     // Used by bochs BIOS to skip the boot menu delay.
     if(settings.fastboot) rtc.cmos_write(0x3f, 0x01);
@@ -2097,23 +2111,24 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
         }
     }
 
-    const SYNC_COMPILATION = false;
-
-    if(SYNC_COMPILATION)
+    if(this.jit_modules)
     {
-        const module = new WebAssembly.Module(code);
-        const result = new WebAssembly.Instance(module, { "e": this.jit_imports });
-        const f = result.exports["f"];
+        // A host that cannot compile at run time (Cloudflare Workers) has the modules that
+        // earlier runs generated, compiled when its code was loaded. The same code generates
+        // the same module; for one it does not have, the page stays interpreted, and the host
+        // may keep the bytes for its next load.
+        const unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 3);
+        const entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 12, unit[2]);
+        const module = this.jit_modules.find(code, unit[0], unit[1], entry_points);
 
-        this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f);
-        this.codegen_finalize_finished(wasm_table_index, start, state_flags);
-
-        if(this.test_hook_did_finalize_wasm)
+        if(!module)
         {
-            this.test_hook_did_finalize_wasm(code);
+            return FINALIZE_UNAVAILABLE;
         }
 
-        return;
+        const f = new WebAssembly.Instance(module, { "e": this.jit_imports }).exports["f"];
+        this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f);
+        return FINALIZE_DONE;
     }
 
     const result = WebAssembly.instantiate(code, { "e": this.jit_imports }).then(result => {
@@ -2126,19 +2141,18 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
         {
             this.test_hook_did_finalize_wasm(code);
         }
-    }).catch(err => {
-        // WebAssembly.instantiate failed (e.g. workerd blocks runtime WASM
-        // compilation).  Do NOT call codegen_finalize_finished — no function
-        // was set in wasm_table, so finalizing would register a null slot
-        // causing "function signature mismatch" on call_indirect.
-        // ctx.compiling stays Some(...), blocking future JIT.  Acceptable:
-        // interpreter works fine in environments that block WASM compilation.
-        if(DEBUG)
-        {
-            console.log(err);
-            debugger;
-        }
     });
+
+    if(DEBUG)
+    {
+        result.catch(e => {
+            console.log(e);
+            debugger;
+            throw e;
+        });
+    }
+
+    return FINALIZE_PENDING;
 };
 
 CPU.prototype.log_uncompiled_code = function(start, end)
@@ -2221,21 +2235,6 @@ CPU.prototype.run_hardware_timers = function(acpi_enabled, now)
     {
         acpi_time = this.devices.acpi.timer(now);
         apic_time = this.apic_timer(now);
-    }
-
-    // SMP cooperative round-robin: after BSP runs its slice, tick each started AP.
-    // set_current_cpu_id() tells the Rust APIC MMIO which CPU is "active" so that
-    // get_current_cpu_id() returns the correct value during each AP slice.
-    if(this.smp_cpu_loop && this.smp_cpu_count && this.smp_is_enabled && this.smp_is_enabled())
-    {
-        const cpu_count = this.smp_cpu_count();
-        for(let cpu_id = 1; cpu_id < cpu_count; cpu_id++)
-        {
-            if(this.set_current_cpu_id) this.set_current_cpu_id(cpu_id);
-            this.smp_cpu_loop(cpu_id);
-        }
-        // Restore current CPU ID to BSP (0) after AP slices
-        if(this.set_current_cpu_id) this.set_current_cpu_id(0);
     }
 
     return Math.min(pit_time, rtc_time, acpi_time, apic_time);

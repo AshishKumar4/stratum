@@ -9,7 +9,7 @@ use crate::cpu::misc_instr::{
     push16, push32,
 };
 use crate::cpu::modrm::{resolve_modrm16, resolve_modrm32};
-use crate::cpu::{apic, ioapic, pic};
+use crate::cpu::{apic, ioapic, pic, ram, smp};
 use crate::dbg::dbg_trace;
 use crate::gen;
 use crate::jit;
@@ -28,7 +28,7 @@ use std::ptr;
 
 mod wasm {
     extern "C" {
-        pub fn call_indirect1(f: i32, x: u16);
+        pub fn call_jit_module(f: i32, initial_state: u16, wasm_table_index_shl16: u32);
     }
 }
 
@@ -71,6 +71,8 @@ pub union reg128 {
     pub u64: [u64; 2],
     pub f32: [f32; 4],
     pub f64: [f64; 2],
+    #[cfg(target_feature = "simd128")]
+    pub v128: core::arch::wasm32::v128,
 }
 
 pub const CHECK_MISSED_ENTRY_POINTS: bool = false;
@@ -343,6 +345,9 @@ pub enum JitExitReason {
     CpuException { code: i32, error_code: Option<i32> },
     SelfModifyingCodeBail,
     ApicWriteBail,
+    /// The RAM pool had no slot for an extent; the instruction runs again after the main loop
+    /// has refilled it (see ram.rs)
+    RamRefillBail,
 }
 
 pub static mut jit_exit_reason: JitExitReason = JitExitReason::None;
@@ -806,6 +811,10 @@ pub unsafe fn call_interrupt_vector(
     is_software_int: bool,
     error_code: Option<i32>,
 ) {
+    ram::without_restart(|| deliver_interrupt(interrupt_nr, is_software_int, error_code))
+}
+
+unsafe fn deliver_interrupt(interrupt_nr: i32, is_software_int: bool, error_code: Option<i32>) {
     if *protected_mode {
         if vm86_mode() && *cr.offset(4) & CR4_VME != 0 {
             panic!("Unimplemented: VME");
@@ -1667,6 +1676,10 @@ pub enum TaskSwitchSource {
 }
 
 pub unsafe fn do_task_switch(selector: i32, error_code: Option<i32>, source: TaskSwitchSource) {
+    ram::without_restart(|| switch_task(selector, error_code, source))
+}
+
+unsafe fn switch_task(selector: i32, error_code: Option<i32>, source: TaskSwitchSource) {
     dbg_log!("do_task_switch sel={:x}", selector);
 
     dbg_assert!(*tss_size_32, "TODO: 16-bit TSS in task switch");
@@ -2077,6 +2090,22 @@ pub unsafe fn do_page_walk(
     let page = (addr as u32 >> 12) as i32;
     let high;
 
+    // Page tables and the page itself are guest physical addresses. Without a free slot for
+    // one of them the instruction is abandoned and runs again (see ram.rs)
+    macro_rules! host_or_restart {
+        ($gpa:expr, $for_writing:expr) => {
+            match ram::host($gpa, $for_writing) {
+                Some(host) => host,
+                None => {
+                    if side_effects {
+                        ram::restart_instruction(jit);
+                    }
+                    return Err(());
+                },
+            }
+        };
+    }
+
     let cr0 = *cr;
     let cr4 = *cr.offset(4);
     let nxe = *efer & EFER_NXE != 0;
@@ -2112,7 +2141,7 @@ pub unsafe fn do_page_walk(
 
             let page_dir_addr =
                 (pdpt_entry as u32 & 0xFFFFF000) + ((((addr as u32) >> 21) & 0x1FF) << 3);
-            let page_dir_entry = memory::read64s(page_dir_addr);
+            let page_dir_entry = memory::read64s(host_or_restart!(page_dir_addr, false));
             if page_dir_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
                 // bits 13 to 20 are reserved in a 2mb page directory entry
                 let reserved_mask = pae_reserved_mask
@@ -2138,7 +2167,7 @@ pub unsafe fn do_page_walk(
         }
         else {
             let page_dir_addr = (*cr.offset(3) as u32 & 0xFFFFF000) + (((addr as u32) >> 22) << 2);
-            let page_dir_entry = memory::read32s(page_dir_addr);
+            let page_dir_entry = memory::read32s(host_or_restart!(page_dir_addr, false));
             (page_dir_addr, page_dir_entry)
         };
 
@@ -2189,7 +2218,7 @@ pub unsafe fn do_page_walk(
                 | if for_writing { PAGE_TABLE_DIRTY_MASK } else { 0 };
 
             if side_effects && page_dir_entry != new_page_dir_entry {
-                memory::write8(page_dir_addr, new_page_dir_entry);
+                memory::write8(host_or_restart!(page_dir_addr, true), new_page_dir_entry);
             }
 
             high = if pae {
@@ -2204,7 +2233,7 @@ pub unsafe fn do_page_walk(
             let (page_table_addr, page_table_entry) = if pae {
                 let page_table_addr =
                     (page_dir_entry as u32 & 0xFFFFF000) + (((addr as u32 >> 12) & 0x1FF) << 3);
-                let page_table_entry = memory::read64s(page_table_addr);
+                let page_table_entry = memory::read64s(host_or_restart!(page_table_addr, false));
                 if page_table_entry as i32 & PAGE_TABLE_PRESENT_MASK != 0 {
                     if page_table_entry as u64 & pae_reserved_mask != 0 {
                         if side_effects {
@@ -2228,7 +2257,7 @@ pub unsafe fn do_page_walk(
             else {
                 let page_table_addr =
                     (page_dir_entry as u32 & 0xFFFFF000) + (((addr as u32 >> 12) & 0x3FF) << 2);
-                let page_table_entry = memory::read32s(page_table_addr);
+                let page_table_entry = memory::read32s(host_or_restart!(page_table_addr, false));
                 (page_table_addr, page_table_entry)
             };
 
@@ -2259,19 +2288,22 @@ pub unsafe fn do_page_walk(
             // Note: dirty bit is only set on the page table entry
             let new_page_dir_entry = page_dir_entry | PAGE_TABLE_ACCESSED_MASK;
             if side_effects && new_page_dir_entry != page_dir_entry {
-                memory::write8(page_dir_addr, new_page_dir_entry);
+                memory::write8(host_or_restart!(page_dir_addr, true), new_page_dir_entry);
             }
             let new_page_table_entry = page_table_entry
                 | PAGE_TABLE_ACCESSED_MASK
                 | if for_writing { PAGE_TABLE_DIRTY_MASK } else { 0 };
             if side_effects && page_table_entry != new_page_table_entry {
-                memory::write8(page_table_addr, new_page_table_entry);
+                memory::write8(host_or_restart!(page_table_addr, true), new_page_table_entry);
             }
 
             high = page_table_entry as u32 & 0xFFFFF000;
             global = page_table_entry & PAGE_TABLE_GLOBAL_MASK == PAGE_TABLE_GLOBAL_MASK
         }
     }
+
+    // From here on `high` is a host address: where the page is in wasm memory
+    let high = host_or_restart!(high, for_writing && side_effects);
 
     if side_effects && tlb_data[page as usize] == 0 {
         if valid_tlb_entries_count == VALID_TLB_ENTRY_MAX {
@@ -2439,6 +2471,7 @@ pub unsafe fn exit_jit() {
         JitExitReason::CpuException { code, error_code } => (code, error_code),
         JitExitReason::SelfModifyingCodeBail => return,
         JitExitReason::ApicWriteBail => return,
+        JitExitReason::RamRefillBail => return,
         JitExitReason::None => {
             dbg_assert!(false, "exit_jit without exit reason");
             return;
@@ -2977,7 +3010,7 @@ pub unsafe fn load_pdpte(cr3: i32) {
     let pdpt_addr = cr3 as u32 & !0x1F;
     // dbg_log!("load_pdpte cr3={:#010x}", cr3 as u32);
     for i in 0..4 {
-        let mut pdpt_entry = memory::read64s(pdpt_addr + 8 * i as u32) as u64;
+        let mut pdpt_entry = memory::read64s(ram::host_committed(pdpt_addr + 8 * i as u32, false)) as u64;
         pdpt_entry &= !0b1110_0000_0000;
         // bits 3 (PWT) and 4 (PCD) are valid in PDPTE; ignore them (no cache emulation)
         pdpt_entry &= !0b11000;
@@ -3192,9 +3225,10 @@ pub unsafe fn cycle_internal() {
         {
             in_jit = true;
         }
-        wasm::call_indirect1(
+        wasm::call_jit_module(
             wasm_table_index as i32 + WASM_TABLE_OFFSET as i32,
             initial_state,
+            (wasm_table_index as u32) << 16,
         );
         #[cfg(debug_assertions)]
         {
@@ -3240,6 +3274,7 @@ pub unsafe fn cycle_internal() {
     else {
         *previous_ip = initial_eip;
         let phys_addr = return_on_pagefault!(get_phys_eip());
+        ram::touch(phys_addr);
 
         match tlb_code[(initial_eip as u32 >> 12) as usize] {
             None => {},
@@ -3313,6 +3348,9 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
         }
 
         i += 1;
+        // Port and MMIO handlers derive the virtual time from the counter, so it is current
+        // before every instruction
+        *instruction_counter += 1;
         let start_eip = *instruction_pointer;
         let opcode = *memory::mem8.offset(phys_addr as isize) as i32;
         *instruction_pointer += 1;
@@ -3337,8 +3375,6 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
     if cfg!(debug_assertions) {
         debug_last_jump = LastJump::Interpreted { phys_addr };
     }
-
-    *instruction_counter += i;
 }
 
 #[no_mangle]
@@ -3375,22 +3411,31 @@ pub unsafe fn segment_prefix_op(seg: i32) {
 
 #[no_mangle]
 pub unsafe fn main_loop() -> f64 {
+    ram::set_in_main_loop(true);
+    let idle_time = run_main_loop();
+    ram::set_in_main_loop(false);
+    idle_time
+}
+
+unsafe fn run_main_loop() -> f64 {
     profiler::stat_increment(stat::MAIN_LOOP);
 
     let start = js::microtick();
+    let multiple_cpus = smp::cpu_count() > 1;
 
     if *in_hlt {
-        if *flags & FLAG_INTERRUPT != 0 {
+        let t = if *flags & FLAG_INTERRUPT != 0 || multiple_cpus {
             let t = js::run_hardware_timers(*acpi_enabled, start);
             handle_irqs();
-            if *in_hlt {
-                profiler::stat_increment(stat::MAIN_LOOP_IDLE);
-                return t;
-            }
+            t
         }
         else {
             // dead
-            return 100.0;
+            100.0
+        };
+        if *in_hlt && !(multiple_cpus && smp::schedule()) {
+            profiler::stat_increment(stat::MAIN_LOOP_IDLE);
+            return t;
         }
     }
 
@@ -3400,7 +3445,13 @@ pub unsafe fn main_loop() -> f64 {
         let now = js::microtick();
         let t = js::run_hardware_timers(*acpi_enabled, now);
         handle_irqs();
-        if *in_hlt {
+        if multiple_cpus {
+            // The time slice of this cpu is over (see smp.rs)
+            if !smp::schedule() {
+                return t;
+            }
+        }
+        else if *in_hlt {
             return t;
         }
 
@@ -3418,6 +3469,7 @@ pub unsafe fn do_many_cycles_native() {
     while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
         && !*in_hlt
     {
+        ram::safe_point();
         cycle_internal();
     }
 }
@@ -4617,7 +4669,9 @@ pub unsafe fn store_current_tsc() { *current_tsc = read_tsc(); }
 #[no_mangle]
 pub unsafe fn handle_irqs() {
     if *flags & FLAG_INTERRUPT != 0 {
-        if let Some(irq) = pic::pic_acknowledge_irq() {
+        // The PIC is wired to the first cpu
+        let pic_irq = if smp::current() == 0 { pic::pic_acknowledge_irq() } else { None };
+        if let Some(irq) = pic_irq {
             pic_call_irq(irq)
         }
         else if *acpi_enabled {
@@ -4656,7 +4710,11 @@ unsafe fn device_raise_irq(i: u8) {
     if *acpi_enabled {
         ioapic::set_irq(i);
     }
-    handle_irqs()
+    handle_irqs();
+    if smp::cpu_count() > 1 && smp::other_cpu_wants_to_run() {
+        // The interrupt is for a cpu that the main loop has to switch to
+        js::stop_idling();
+    }
 }
 
 #[no_mangle]

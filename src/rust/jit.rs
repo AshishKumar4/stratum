@@ -34,16 +34,28 @@ mod unsafe_jit {
 
     #[link(wasm_import_module = "env")]
     extern "C" {
+        /// Turn the generated module into a function in the wasm table. Returns one of the
+        /// FINALIZE_* values
         pub fn codegen_finalize(
             wasm_table_index: WasmTableIndex,
             phys_addr: u32,
             state_flags: CachedStateFlags,
             ptr: u32,
             len: u32,
-        );
+        ) -> u32;
         pub fn jit_clear_func(wasm_table_index: WasmTableIndex);
+        /// Entry points that an earlier run found in a page with this content: write up to
+        /// `max` page offsets to `out` and return how many
+        pub fn jit_known_entry_points(key_low: u32, key_high: u32, out: *mut u16, max: u32) -> u32;
     }
 }
+
+/// The host compiles the module and calls codegen_finalize_finished later
+const FINALIZE_PENDING: u32 = 0;
+/// The function is in the wasm table
+const FINALIZE_DONE: u32 = 1;
+/// The host has no compiled form of this module: the page stays interpreted
+const FINALIZE_UNAVAILABLE: u32 = 2;
 
 fn codegen_finalize(
     wasm_table_index: WasmTableIndex,
@@ -51,8 +63,43 @@ fn codegen_finalize(
     state_flags: CachedStateFlags,
     ptr: u32,
     len: u32,
-) {
+) -> u32 {
     unsafe { unsafe_jit::codegen_finalize(wasm_table_index, phys_addr, state_flags, ptr, len) }
+}
+
+/// What a module was generated from. A host that keeps compiled modules between runs reads
+/// this next to the module: a page with the same key gets the same entry points next time
+/// (jit_known_entry_points) and with them the same module
+#[repr(C)]
+pub struct UnitDescription {
+    key_low: u32,
+    key_high: u32,
+    entry_point_count: u32,
+    entry_points: [u16; 0x1000],
+}
+
+static mut UNIT_DESCRIPTION: UnitDescription = UnitDescription {
+    key_low: 0,
+    key_high: 0,
+    entry_point_count: 0,
+    entry_points: [0; 0x1000],
+};
+
+#[no_mangle]
+pub unsafe fn jit_unit_description() -> u32 { &raw mut UNIT_DESCRIPTION as u32 }
+
+/// Identifies the code of a page: its bytes and the cpu state the module is generated for
+fn unit_key(page: Page, state_flags: CachedStateFlags, cs_offset: u32) -> u64 {
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |value: u64| hash = (hash ^ value).wrapping_mul(FNV_PRIME);
+    let words = unsafe { memory::mem8.offset(page.to_address() as isize) } as *const u64;
+    for i in 0..0x1000 / 8 {
+        mix(unsafe { words.offset(i).read_unaligned() });
+    }
+    mix(state_flags.to_u32() as u64);
+    mix(cs_offset as u64);
+    hash
 }
 
 pub fn jit_clear_func(wasm_table_index: WasmTableIndex) {
@@ -67,7 +114,9 @@ static mut JIT_DISABLED: bool = false;
 // - v8 poorly handles large br_table elements and OOMs on modules much smaller than the above limit
 //   See https://bugs.chromium.org/p/v8/issues/detail?id=9697 and https://bugs.chromium.org/p/v8/issues/detail?id=9141
 //   Will hopefully be fixed in the near future by generating direct control flow
-static mut MAX_PAGES: u32 = 3;
+// A module covers one page, so its bytes depend only on that page (see UnitDescription).
+// Jumps to another page leave the module
+static mut MAX_PAGES: u32 = 1;
 
 static mut JIT_USE_LOOP_SAFETY: bool = true;
 
@@ -137,6 +186,9 @@ struct JitState {
     pages: HashMap<Page, PageInfo>,
     wasm_table_index_free_list: Vec<WasmTableIndex>,
     compiling: Option<(WasmTableIndex, CompilingPageState)>,
+    // How often the host had no compiled module for a page. The page gets that much hotter
+    // before it is generated again
+    unavailable: HashMap<Page, u32>,
     #[cfg(debug_assertions)]
     wasm_table_index_to_page: HashMap<WasmTableIndex, HashSet<Page>>,
 }
@@ -224,6 +276,7 @@ impl JitState {
 
             wasm_table_index_free_list: Vec::from_iter(wasm_table_indices),
             compiling: None,
+            unavailable: HashMap::new(),
 
             #[cfg(debug_assertions)]
             wasm_table_index_to_page: HashMap::new(),
@@ -345,7 +398,6 @@ pub struct JitContext<'a> {
     pub current_instruction: Instruction,
     pub previous_instruction: Instruction,
     pub instruction_counter: WasmLocal,
-    pub wasm_table_index: WasmTableIndex,
 }
 impl<'a> JitContext<'a> {
     pub fn reg(&self, i: u32) -> WasmLocal {
@@ -426,9 +478,11 @@ pub fn jit_find_cache_entry_in_page(
     return -1;
 }
 
+/// The result must not depend on the order in which the entry points were found (see
+/// UnitDescription), so they are visited in ascending order
 fn jit_find_basic_blocks(
     ctx: &mut JitState,
-    entry_points: HashSet<i32>,
+    entry_points: Vec<i32>,
     cpu: CpuContext,
 ) -> Vec<BasicBlock> {
     fn follow_jump(
@@ -486,7 +540,9 @@ fn jit_find_basic_blocks(
 
                 *hotness = 0;
 
-                for &addr_low in entry_points.iter() {
+                let mut entry_points: Vec<u16> = entry_points.iter().copied().collect();
+                entry_points.sort_unstable();
+                for addr_low in entry_points {
                     let addr = virt_target & !0xFFF | addr_low as i32;
                     to_visit_stack.push(addr);
                     marked_as_entry.insert(addr);
@@ -867,8 +923,19 @@ fn jit_analyze_and_generate(
     dbg_assert!(
         cpu::translate_address_read_no_side_effects(virt_entry_point).unwrap() == phys_entry_point
     );
+    let mut page_offsets: Vec<u16> = entry_points.iter().copied().collect();
+    page_offsets.sort_unstable();
+
+    let key = unit_key(page, state_flags, cs_offset);
+    unsafe {
+        UNIT_DESCRIPTION.key_low = key as u32;
+        UNIT_DESCRIPTION.key_high = (key >> 32) as u32;
+        UNIT_DESCRIPTION.entry_point_count = page_offsets.len() as u32;
+        UNIT_DESCRIPTION.entry_points[..page_offsets.len()].copy_from_slice(&page_offsets);
+    }
+
     let virt_page = Page::page_of(virt_entry_point as u32);
-    let entry_points: HashSet<i32> = entry_points
+    let entry_points: Vec<i32> = page_offsets
         .iter()
         .map(|e| virt_page.to_address() as i32 | *e as i32)
         .collect();
@@ -998,7 +1065,6 @@ fn jit_analyze_and_generate(
         &basic_block_by_addr,
         cpu,
         &mut ctx.wasm_builder,
-        wasm_table_index,
         state_flags,
     );
     dbg_assert!(!entries.is_empty());
@@ -1036,14 +1102,21 @@ fn jit_analyze_and_generate(
 
     let phys_addr = page.to_address();
 
-    // will call codegen_finalize_finished asynchronously when finished
-    codegen_finalize(
+    match codegen_finalize(
         wasm_table_index,
         phys_addr,
         state_flags,
         ctx.wasm_builder.get_output_ptr() as u32,
         ctx.wasm_builder.get_output_len(),
-    );
+    ) {
+        FINALIZE_DONE => finalize_finished(ctx, wasm_table_index, phys_addr, state_flags),
+        FINALIZE_UNAVAILABLE => {
+            ctx.compiling = None;
+            free_wasm_table_index(ctx, wasm_table_index);
+            *ctx.unavailable.entry(page).or_insert(0) += 1;
+        },
+        status => dbg_assert!(status == FINALIZE_PENDING),
+    }
 
     check_jit_state_invariants(ctx);
 }
@@ -1054,8 +1127,15 @@ pub fn codegen_finalize_finished(
     phys_addr: u32,
     state_flags: CachedStateFlags,
 ) {
-    let mut ctx = get_jit_state();
+    finalize_finished(&mut get_jit_state(), wasm_table_index, phys_addr, state_flags)
+}
 
+fn finalize_finished(
+    ctx: &mut JitState,
+    wasm_table_index: WasmTableIndex,
+    phys_addr: u32,
+    state_flags: CachedStateFlags,
+) {
     dbg_assert!(wasm_table_index != WasmTableIndex(0));
 
     dbg_log!(
@@ -1072,8 +1152,8 @@ pub fn codegen_finalize_finished(
             dbg_assert!(wasm_table_index == in_progress_wasm_table_index);
 
             profiler::stat_increment(stat::INVALIDATE_MODULE_WRITTEN_WHILE_COMPILED);
-            free_wasm_table_index(&mut ctx, wasm_table_index);
-            check_jit_state_invariants(&mut ctx);
+            free_wasm_table_index(ctx, wasm_table_index);
+            check_jit_state_invariants(ctx);
             return;
         },
         Some((in_progress_wasm_table_index, CompilingPageState::Compiling { pages })) => {
@@ -1113,7 +1193,7 @@ pub fn codegen_finalize_finished(
                 (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
             );
             if compiled_pages.contains(&tlb_physical_page) {
-                update_tlb_code_ctx(&ctx, Page::of_u32(page as u32), tlb_physical_page);
+                update_tlb_code_ctx(ctx, Page::of_u32(page as u32), tlb_physical_page);
             }
         }
     }
@@ -1130,10 +1210,10 @@ pub fn codegen_finalize_finished(
 
         dbg_log!("unused after overwrite {}", index.to_u16());
         profiler::stat_increment(stat::INVALIDATE_MODULE_UNUSED_AFTER_OVERWRITE);
-        free_wasm_table_index(&mut ctx, index);
+        free_wasm_table_index(ctx, index);
     }
 
-    check_jit_state_invariants(&mut ctx);
+    check_jit_state_invariants(ctx);
 }
 
 pub fn update_tlb_code(virt_page: Page, phys_page: Page) {
@@ -1189,7 +1269,6 @@ fn jit_generate_module(
     basic_blocks: &HashMap<u32, BasicBlock>,
     mut cpu: CpuContext,
     builder: &mut WasmBuilder,
-    wasm_table_index: WasmTableIndex,
     state_flags: CachedStateFlags,
 ) -> Vec<(u32, u16)> {
     builder.reset();
@@ -1233,7 +1312,6 @@ fn jit_generate_module(
         current_instruction: Instruction::Other,
         previous_instruction: Instruction::Other,
         instruction_counter,
-        wasm_table_index,
     };
 
     let entry_blocks = {
@@ -1269,11 +1347,13 @@ fn jit_generate_module(
         dbg_assert!(i < 0x10000);
         index_for_addr.insert(addr, i as u16);
     }
-    for b in basic_blocks.values() {
-        if !index_for_addr.contains_key(&b.addr) {
+    let mut block_addresses: Vec<u32> = basic_blocks.keys().copied().collect();
+    block_addresses.sort_unstable();
+    for addr in block_addresses {
+        if !index_for_addr.contains_key(&addr) {
             let i = index_for_addr.len();
             dbg_assert!(i < 0x10000);
-            index_for_addr.insert(b.addr, i as u16);
+            index_for_addr.insert(addr, i as u16);
         }
     }
 
@@ -1319,7 +1399,10 @@ fn jit_generate_module(
                     BasicBlockType::AbsoluteEip => {
                         // Check if we can stay in this module, if not exit
                         codegen::gen_get_eip(ctx.builder);
-                        ctx.builder.const_i32(wasm_table_index.to_u16() as i32);
+                        ctx.builder
+                            .get_local(&ctx.builder.arg_local_wasm_table_index_shl16.unsafe_clone());
+                        ctx.builder.const_i32(16);
+                        ctx.builder.shr_u_i32();
                         ctx.builder.const_i32(state_flags.to_u32() as i32);
                         ctx.builder.call_fn3_ret("jit_find_cache_entry_in_page");
                         ctx.builder.tee_local(target_block);
@@ -2089,6 +2172,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
     let mut ctx = get_jit_state();
     let is_compiling = ctx.compiling.is_some();
     let page = Page::page_of(phys_address);
+    let threshold = JIT_THRESHOLD << ctx.unavailable.get(&page).map_or(0, |&n| n.min(6));
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
@@ -2100,13 +2184,30 @@ pub fn jit_increase_hotness_and_maybe_compile(
     }
 
     *hotness += heat;
-    if *hotness >= JIT_THRESHOLD {
+    if *hotness >= threshold {
         if is_compiling {
             return;
         }
         // only try generating if we're in the correct address space
         if cpu::translate_address_read_no_side_effects(virt_address) == Ok(phys_address) {
             *hotness = 0;
+
+            let key = unit_key(page, state_flags, cs_offset);
+            let mut known = [0u16; 0x1000];
+            let known_count = unsafe {
+                unsafe_jit::jit_known_entry_points(
+                    key as u32,
+                    (key >> 32) as u32,
+                    known.as_mut_ptr(),
+                    known.len() as u32,
+                )
+            };
+            entry_points.extend(
+                known[..known_count as usize]
+                    .iter()
+                    .filter(|&&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32)),
+            );
+
             jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags)
         }
         else {
@@ -2236,6 +2337,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
         Some(_) => {
             profiler::stat_increment(stat::INVALIDATE_PAGE_HAD_ENTRY_POINTS);
             did_have_code = true;
+            ctx.unavailable.remove(&page);
 
             match &ctx.compiling {
                 Some((index, CompilingPageState::Compiling { pages })) => {
