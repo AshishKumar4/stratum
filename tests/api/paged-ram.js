@@ -134,7 +134,7 @@ if(counts.loads === 0 && POOL_MB < 256) fail("nothing was paged");
 console.error("%d ms, %d loads, %d stores, stats %o", Date.now() - started, counts.loads, counts.stores, emulator.v86.cpu.ram_get_stats());
 
 // A checkpoint as a host takes it: the memory that changed, then the state of the devices
-emulator.serial0_send("dd if=/dev/urandom of=/tmp/blob bs=1M count=48 2>/dev/null; echo sum $(md5sum /tmp/blob)\n");
+emulator.serial0_send("dd if=/dev/urandom of=/tmp/blob bs=1M count=48 2>/dev/null; echo sum $(md5sum /tmp/blob) $(wc -c < /tmp/blob)\n");
 const sum = await line_with("sum ");
 await emulator.stop();
 const cpu = emulator.v86.cpu;
@@ -163,10 +163,11 @@ emulator.v86.cpu.video_memory_restore((chunk, into) =>
 });
 listen(emulator);
 emulator.run();
-emulator.serial0_send("echo again $(md5sum /tmp/blob)\n");
+emulator.serial0_send("echo again $(md5sum /tmp/blob) $(wc -c < /tmp/blob)\n");
 const again = await line_with("again ");
 
 console.error("%d ms in all", Date.now() - started);
 await emulator.destroy();
-const checksum = l => /^[0-9a-f]{32} /.exec(l.slice(l.indexOf(" ") + 1))?.[0];
+// The checksum of the whole blob: a guest that ran out of memory wrote a shorter one
+const checksum = l => /^[0-9a-f]{32} /.exec(l.slice(l.indexOf(" ") + 1))?.[0] + (l.endsWith(" " + 48 * MB) ? "" : "short");
 if(!checksum(sum) || checksum(sum) !== checksum(again)) fail("the memory of the checkpoint is not what the guest had: " + sum + " / " + again);
