@@ -495,22 +495,16 @@ unsafe fn get_tss_ss_esp(dpl: u8) -> OrPageFault<(i32, i32)> {
         if tss_stack_offset + 7 > *segment_limits.offset(TR as isize) {
             panic!("#TS handler");
         }
-        let addr = translate_address_system_read(
-            *segment_offsets.offset(TR as isize) + tss_stack_offset as i32,
-        )?;
-        dbg_assert!(addr & 0xFFF <= 0x1000 - 6);
-        (memory::read16(addr + 4), memory::read32s(addr))
+        let address = *segment_offsets.offset(TR as isize) + tss_stack_offset as i32;
+        (read_system(address + 4, 2)? as i32, read_system(address, 4)? as i32)
     }
     else {
         let tss_stack_offset = ((dpl << 2) + 2) as u32;
         if tss_stack_offset + 3 > *segment_limits.offset(TR as isize) {
             panic!("#TS handler");
         }
-        let addr = translate_address_system_read(
-            *segment_offsets.offset(TR as isize) + tss_stack_offset as i32,
-        )?;
-        dbg_assert!(addr & 0xFFF <= 0x1000 - 4);
-        (memory::read16(addr + 2), memory::read16(addr))
+        let address = *segment_offsets.offset(TR as isize) + tss_stack_offset as i32;
+        (read_system(address + 2, 2)? as i32, read_system(address, 2)? as i32)
     })
 }
 
@@ -833,8 +827,9 @@ unsafe fn deliver_interrupt(interrupt_nr: i32, is_software_int: bool, error_code
             panic!("Unimplemented: #GP handler");
         }
 
-        let descriptor = InterruptDescriptor::of_u64(return_on_pagefault!(read_descriptor(
-            *idtr_offset + (interrupt_nr << 3)
+        let descriptor = InterruptDescriptor::of_u64(return_on_pagefault!(read_system(
+            *idtr_offset + (interrupt_nr << 3),
+            8
         )));
 
         let mut offset = descriptor.offset();
@@ -2702,23 +2697,29 @@ pub unsafe fn lookup_segment_selector(
 
     let descriptor_address = selector.descriptor_offset() as i32 + table_offset as i32;
 
-    let descriptor = SegmentDescriptor::of_u64(read_descriptor(descriptor_address)?);
+    let descriptor = SegmentDescriptor::of_u64(read_system(descriptor_address, 8)?);
 
     Ok(Ok((descriptor, descriptor_address)))
 }
 
-/// The eight bytes of an entry of a descriptor table. An entry may lie across two pages, and
-/// their frames are not next to each other in the host.
-unsafe fn read_descriptor(address: i32) -> OrPageFault<u64> {
-    if address & 0xFFF <= 0x1000 - 8 {
-        return Ok(memory::read64s(translate_address_system_read(address)?) as u64);
+/// Up to eight bytes of a system table, read with the rights of the system. A value may lie
+/// across two pages, and their frames are not next to each other in the host.
+unsafe fn read_system(address: i32, bytes: i32) -> OrPageFault<u64> {
+    if address & 0xFFF <= 0x1000 - bytes {
+        let host = translate_address_system_read(address)?;
+        return Ok(match bytes {
+            8 => memory::read64s(host) as u64,
+            4 => memory::read32s(host) as u32 as u64,
+            2 => memory::read16(host) as u64,
+            _ => memory::read8(host) as u64,
+        });
     }
-    let mut descriptor = 0;
-    for i in 0..8 {
+    let mut value = 0;
+    for i in 0..bytes {
         let byte = memory::read8(translate_address_system_read(address.wrapping_add(i))?);
-        descriptor |= (byte as u64) << (8 * i);
+        value |= (byte as u64) << (8 * i);
     }
-    Ok(descriptor)
+    Ok(value)
 }
 
 #[inline(never)]
@@ -3060,24 +3061,16 @@ pub unsafe fn test_privileges_for_io(port: i32, size: i32) -> bool {
         let tsr_offset = *segment_offsets.offset(TR as isize);
 
         if tsr_size >= 0x67 {
-            dbg_assert!(tsr_offset + 0x64 + 2 & 0xFFF < 0xFFF);
-
-            let iomap_base = memory::read16(return_on_pagefault!(
-                translate_address_system_read(tsr_offset + 0x64 + 2),
-                false
-            ));
+            let iomap_base = return_on_pagefault!(read_system(tsr_offset + 0x64 + 2, 2), false) as i32;
             let high_port = port + size - 1;
 
             if tsr_size >= (iomap_base + (high_port >> 3)) as u32 {
                 let mask = ((1 << size) - 1) << (port & 7);
-                let addr = return_on_pagefault!(
-                    translate_address_system_read(tsr_offset + iomap_base + (port >> 3)),
+                let bytes = if mask & 0xFF00 != 0 { 2 } else { 1 };
+                let port_info = return_on_pagefault!(
+                    read_system(tsr_offset + iomap_base + (port >> 3), bytes),
                     false
-                );
-                let port_info =
-                    if mask & 0xFF00 != 0 { memory::read16(addr) } else { memory::read8(addr) };
-
-                dbg_assert!(addr & 0xFFF < 0xFFF);
+                ) as i32;
 
                 if port_info & mask == 0 {
                     return true;

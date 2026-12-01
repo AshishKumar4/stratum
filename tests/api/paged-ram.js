@@ -142,6 +142,8 @@ let saved = 0;
 const save = (page, bytes) => { saved++; stored.set(page, bytes.slice()); };
 while(!cpu.ram_save_changed(save, 256));
 cpu.ram_save_low(save);
+const video = new Map();
+while(!cpu.video_memory_save_changed((chunk, bytes) => video.set(chunk, bytes.slice()), 16));
 const state = await emulator.save_state();
 const checkpoint = new Map(stored);
 console.error("Checkpoint: %d pages saved, %d pages in the store, state of %d bytes", saved, checkpoint.size, state.byteLength);
@@ -153,6 +155,12 @@ emulator = new V86({ ...options(), autostart: false });
 await new Promise(resolve => emulator.add_listener("emulator-loaded", resolve));
 await emulator.restore_state(state);
 emulator.v86.cpu.ram_restore_from_store(checkpoint.keys());
+emulator.v86.cpu.video_memory_restore((chunk, into) =>
+{
+    const bytes = video.get(chunk);
+    if(bytes) into.set(bytes);
+    return !!bytes;
+});
 listen(emulator);
 emulator.run();
 emulator.serial0_send("echo again $(md5sum /tmp/blob)\n");
