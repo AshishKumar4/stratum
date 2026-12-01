@@ -26,6 +26,12 @@ has is compiled when it first runs, not when it is hot again. `find` is told how
 instructions were interpreted in the page before the module was generated, so that a host can
 tell which of the modules that it lacks are worth loading.
 
+The bytes of a module must not depend on the build of the emulator either, or a host loses every
+module that it kept with each build. Generated code refers to memory by address, so everything
+that it refers to has a fixed address in `src/rust/cpu/global_pointers.rs`, below the data of
+the linker (`GLOBAL_BASE` in the Makefile): the cpu state, and the TLB. A static has another
+address with every build. `tools/rust-lld-wrapper` keeps the stack out of that area.
+
 **Several cpus** (`src/rust/cpu/smp.rs`, `options.cpu_count`). Up to 8, executed one at a time.
 Each has its own local APIC; interrupts are routed by destination; INIT and startup IPIs work.
 A cpu that executes PAUSE ends its time slice there, in the interpreter and in compiled code:

@@ -27,11 +27,15 @@ def main():
 
     lld = find_rust_lld()
 
-    result = subprocess.run([lld] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def link(args):
+        return subprocess.run([lld] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    if b"--global-base cannot be less than stack size when --stack-first is used" in result.stderr:
-        args += ["--no-stack-first"]
-        result = subprocess.run([lld] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # The stack lies after the data, never at the start of memory: the fixed addresses of
+    # src/rust/cpu/global_pointers.rs are there. A linker that puts the stack first by default
+    # knows this flag. An older one does not know it, and does not put the stack first.
+    result = link(args + ["--no-stack-first"])
+    if b"no-stack-first" in result.stderr:
+        result = link(args)
 
     sys.stderr.buffer.write(result.stderr)
     sys.stdout.buffer.write(result.stdout)

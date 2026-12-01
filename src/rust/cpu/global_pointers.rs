@@ -4,6 +4,13 @@ use crate::cpu::cpu::reg128;
 use crate::softfloat::F80;
 use crate::state_flags::CachedStateFlags;
 
+/// The TLB: an entry for every virtual page. Generated code has this address in it. A host
+/// that keeps generated modules across builds of the emulator can use them only as long as the
+/// table does not move. So it lies at a fixed address below the data of the linker
+/// (--global-base in the Makefile), like everything else here, and is not a static: the linker
+/// put that somewhere else with every build, and no stored module matched the next one.
+pub const tlb_data: *mut [i32; 0x100000] = 0x1000 as *mut [i32; 0x100000];
+
 pub const reg8: *mut u8 = 64 as *mut u8;
 pub const reg16: *mut u16 = 64 as *mut u16;
 pub const reg32: *mut i32 = 64 as *mut i32;

@@ -253,7 +253,7 @@ fn check_jit_state_invariants(ctx: &mut JitState) {
 
     for i in 0..unsafe { cpu::valid_tlb_entries_count } {
         let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-        let entry = unsafe { cpu::tlb_data[page as usize] };
+        let entry = unsafe { (*global_pointers::tlb_data)[page as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(
                 (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
@@ -1199,7 +1199,7 @@ fn finalize_finished(
 
     for i in 0..unsafe { cpu::valid_tlb_entries_count } {
         let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-        let entry = unsafe { cpu::tlb_data[page as usize] };
+        let entry = unsafe { (*global_pointers::tlb_data)[page as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(
                 (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
@@ -1233,7 +1233,7 @@ pub fn update_tlb_code(virt_page: Page, phys_page: Page) {
 }
 
 fn update_tlb_code_ctx(ctx: &JitState, virt_page: Page, phys_page: Page) {
-    if unsafe { cpu::tlb_data[virt_page.to_u32() as usize] } & (cpu::TLB_VALID | cpu::TLB_NO_EXEC)
+    if unsafe { (*global_pointers::tlb_data)[virt_page.to_u32() as usize] } & (cpu::TLB_VALID | cpu::TLB_NO_EXEC)
         != cpu::TLB_VALID
     {
         cpu::clear_tlb_code(virt_page.to_u32() as i32);
@@ -2341,7 +2341,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
 
             for i in 0..unsafe { cpu::valid_tlb_entries_count } {
                 let page = unsafe { cpu::valid_tlb_entries[i as usize] };
-                let entry = unsafe { cpu::tlb_data[page as usize] };
+                let entry = unsafe { (*global_pointers::tlb_data)[page as usize] };
                 if 0 != entry {
                     let tlb_physical_page = Page::of_u32(
                         (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
@@ -2356,7 +2356,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
                                 if !ctx.entry_points.contains_key(&tlb_physical_page)
                                     && !ctx.pages.contains_key(&tlb_physical_page)
                                 {
-                                    cpu::tlb_data[page as usize] &= !cpu::TLB_HAS_CODE;
+                                    (*global_pointers::tlb_data)[page as usize] &= !cpu::TLB_HAS_CODE;
                                 }
                             }
                         },

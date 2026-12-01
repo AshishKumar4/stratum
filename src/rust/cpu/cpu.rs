@@ -328,7 +328,6 @@ pub struct Code {
     pub state_table: [u16; 0x1000],
 }
 
-pub static mut tlb_data: [i32; 0x100000] = [0; 0x100000];
 pub static mut tlb_code: [Option<ptr::NonNull<Code>>; 0x100000] = [None; 0x100000];
 
 pub static mut valid_tlb_entries: [i32; 10000] = [0; 10000];
@@ -1983,7 +1982,7 @@ pub unsafe fn translate_address_write(address: i32) -> OrPageFault<u32> {
     translate_address(address, true, *cpl == 3, false, true, false)
 }
 pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -> OrPageFault<u32> {
-    let mut entry = tlb_data[(address as u32 >> 12) as usize];
+    let mut entry = (*tlb_data)[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
         entry = do_page_walk(address, true, user, true, true, false)?.get();
@@ -2025,7 +2024,7 @@ pub unsafe fn translate_address(
     side_effects: bool,
     is_instruction_fetch: bool,
 ) -> OrPageFault<u32> {
-    let mut entry = tlb_data[(address as u32 >> 12) as usize];
+    let mut entry = (*tlb_data)[(address as u32 >> 12) as usize];
     if entry
         & (TLB_VALID
             | if user { TLB_NO_USER } else { 0 }
@@ -2047,7 +2046,7 @@ pub unsafe fn translate_address(
 }
 
 pub unsafe fn translate_address_write_and_can_skip_dirty(address: i32) -> OrPageFault<(u32, bool)> {
-    let mut entry = tlb_data[(address as u32 >> 12) as usize];
+    let mut entry = (*tlb_data)[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
         entry = do_page_walk(address, true, user, false, true, false)?.get();
@@ -2298,7 +2297,7 @@ pub unsafe fn do_page_walk(
     // From here on `high` is a host address: where the page is in wasm memory
     let high = host_or_restart!(high, for_writing && side_effects);
 
-    if side_effects && tlb_data[page as usize] == 0 {
+    if side_effects && (*tlb_data)[page as usize] == 0 {
         if valid_tlb_entries_count == VALID_TLB_ENTRY_MAX {
             profiler::stat_increment(stat::TLB_FULL);
             clear_tlb();
@@ -2350,7 +2349,7 @@ pub unsafe fn do_page_walk(
     if side_effects {
         // bake in the addition with memory::mem8 to save an instruction from the fast path
         // of memory accesses
-        tlb_data[page as usize] = tlb_entry;
+        (*tlb_data)[page as usize] = tlb_entry;
 
         let virt_page = Page::page_of(addr as u32);
         jit::update_tlb_code(virt_page, Page::page_of(high));
@@ -2372,13 +2371,13 @@ pub unsafe fn full_clear_tlb() {
     for i in 0..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize];
         clear_tlb_code(page);
-        tlb_data[page as usize] = 0;
+        (*tlb_data)[page as usize] = 0;
     }
     valid_tlb_entries_count = 0;
 
     if CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
-        for &entry in tlb_data.iter() {
+        for &entry in (&*tlb_data).iter() {
             dbg_assert!(entry == 0);
         }
     };
@@ -2392,7 +2391,7 @@ pub unsafe fn clear_tlb() {
     let mut global_page_offset = 0;
     for i in 0..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize];
-        let entry = tlb_data[page as usize];
+        let entry = (*tlb_data)[page as usize];
         if 0 != entry & TLB_GLOBAL {
             // reinsert at the front
             valid_tlb_entries[global_page_offset as usize] = page;
@@ -2400,14 +2399,14 @@ pub unsafe fn clear_tlb() {
         }
         else {
             clear_tlb_code(page);
-            tlb_data[page as usize] = 0;
+            (*tlb_data)[page as usize] = 0;
         }
     }
     valid_tlb_entries_count = global_page_offset;
 
     if CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
-        for &entry in tlb_data.iter() {
+        for &entry in (&*tlb_data).iter() {
             dbg_assert!(entry == 0 || 0 != entry & TLB_GLOBAL);
         }
     };
@@ -2518,7 +2517,7 @@ pub unsafe fn trigger_pagefault(
     // invalidate tlb entry
     let page = ((addr as u32) >> 12) as i32;
     clear_tlb_code(page);
-    tlb_data[page as usize] = 0;
+    (*tlb_data)[page as usize] = 0;
     let instruction_fetch = is_instruction_fetch
         && (*cr.offset(4) & CR4_SMEP != 0 || *cr.offset(4) & CR4_PAE != 0 && *efer & EFER_NXE != 0);
     let error_code = (instruction_fetch as i32) << 4
@@ -2546,14 +2545,14 @@ pub unsafe fn trigger_pagefault(
 pub fn tlb_set_has_code(physical_page: Page, has_code: bool) {
     for i in 0..unsafe { valid_tlb_entries_count } {
         let page = unsafe { valid_tlb_entries[i as usize] };
-        let entry = unsafe { tlb_data[page as usize] };
+        let entry = unsafe { (*tlb_data)[page as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(
                 (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
             );
             if physical_page == tlb_physical_page {
                 unsafe {
-                    tlb_data[page as usize] =
+                    (*tlb_data)[page as usize] =
                         if has_code { entry | TLB_HAS_CODE } else { entry & !TLB_HAS_CODE }
                 }
                 if !has_code {
@@ -2569,14 +2568,14 @@ pub fn tlb_set_has_code_multiple(physical_pages: &HashSet<Page>, has_code: bool)
     let physical_pages: Vec<Page> = physical_pages.into_iter().copied().collect();
     for i in 0..unsafe { valid_tlb_entries_count } {
         let page = unsafe { valid_tlb_entries[i as usize] };
-        let entry = unsafe { tlb_data[page as usize] };
+        let entry = unsafe { (*tlb_data)[page as usize] };
         if 0 != entry {
             let tlb_physical_page = Page::of_u32(
                 (entry as u32 >> 12 ^ page as u32) - (unsafe { memory::mem8 } as u32 >> 12),
             );
             if physical_pages.contains(&tlb_physical_page) {
                 unsafe {
-                    tlb_data[page as usize] =
+                    (*tlb_data)[page as usize] =
                         if has_code { entry | TLB_HAS_CODE } else { entry & !TLB_HAS_CODE }
                 }
             }
@@ -2593,7 +2592,7 @@ pub fn check_tlb_invariants() {
 
     for i in 0..unsafe { valid_tlb_entries_count } {
         let page = unsafe { valid_tlb_entries[i as usize] };
-        let entry = unsafe { tlb_data[page as usize] };
+        let entry = unsafe { (*tlb_data)[page as usize] };
 
         if 0 == entry || 0 != entry & TLB_IN_MAPPED_RANGE {
             // there's no code in mapped memory
@@ -4607,7 +4606,7 @@ pub unsafe fn invlpg(addr: i32) {
     // empties by calling clear_tlb, which removes this entry as it isn't global.
     // This however means that valid_tlb_entries can contain some invalid entries
     clear_tlb_code(page);
-    tlb_data[page as usize] = 0;
+    (*tlb_data)[page as usize] = 0;
     *last_virt_eip = -1;
 }
 
@@ -4654,7 +4653,7 @@ pub unsafe fn get_valid_tlb_entries_count() -> i32 {
     let mut result = 0;
     for i in 0..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize];
-        let entry = tlb_data[page as usize];
+        let entry = (*tlb_data)[page as usize];
         if 0 != entry {
             result += 1
         }
@@ -4670,7 +4669,7 @@ pub unsafe fn get_valid_global_tlb_entries_count() -> i32 {
     let mut result = 0;
     for i in 0..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize];
-        let entry = tlb_data[page as usize];
+        let entry = (*tlb_data)[page as usize];
         if 0 != entry & TLB_GLOBAL {
             result += 1
         }

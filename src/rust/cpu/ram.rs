@@ -42,7 +42,7 @@
 //! the main loop is not running.
 
 use crate::cpu::cpu;
-use crate::cpu::global_pointers::memory_size;
+use crate::cpu::global_pointers::{memory_size, tlb_data};
 use crate::cpu::memory;
 use crate::jit;
 use crate::page::Page;
@@ -321,7 +321,7 @@ unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
         FRAME_IN_TLB.fill(0);
         for i in 0..cpu::valid_tlb_entries_count {
             let virtual_page = cpu::valid_tlb_entries[i as usize];
-            let entry = cpu::tlb_data[virtual_page as usize];
+            let entry = (*tlb_data)[virtual_page as usize];
             if entry != 0 && entry & cpu::TLB_IN_MAPPED_RANGE == 0 {
                 let host = (entry as u32 & !0xFFF ^ (virtual_page as u32) << 12) - memory::mem8 as u32;
                 FRAME_IN_TLB[(host >> PAGE_SHIFT) as usize] = 1;

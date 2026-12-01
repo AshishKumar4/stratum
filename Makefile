@@ -67,11 +67,15 @@ CLOSURE_FLAGS=\
 		--language_in ECMASCRIPT_2020\
 		--language_out ECMASCRIPT_2020
 
+# The data of the linker begins here. Below it are the fixed addresses of
+# src/rust/cpu/global_pointers.rs: the cpu state in the first 4 KiB, then the TLB of 4 MiB.
+GLOBAL_BASE=4198400
+
 CARGO_FLAGS_SAFE=\
 		--target wasm32-unknown-unknown \
 		-- \
 		-C linker=tools/rust-lld-wrapper \
-		-C link-args="--import-table --global-base=4096 $(STRIP_DEBUG_FLAG)" \
+		-C link-args="--import-table --global-base=$(GLOBAL_BASE) $(STRIP_DEBUG_FLAG)" \
 		-C link-args="build/softfloat.o" \
 		-C link-args="build/zstddeclib.o" \
 		--verbose
