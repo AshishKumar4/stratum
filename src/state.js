@@ -2,7 +2,11 @@ import { h } from "./lib.js";
 import { dbg_assert, dbg_log } from "./log.js";
 import { CPU } from "./cpu.js";
 
-const STATE_VERSION = 6;
+/**
+ * The version of what save_state writes. A state of another version cannot be restored. A host
+ * that keeps states across builds of the emulator names them by it.
+ */
+export const STATE_VERSION = 6;
 const STATE_MAGIC = 0x86768676|0;
 const STATE_INDEX_MAGIC = 0;
 const STATE_INDEX_VERSION = 1;

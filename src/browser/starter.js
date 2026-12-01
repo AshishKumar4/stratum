@@ -28,6 +28,7 @@ import { FS } from "../../lib/filesystem.js";
 // (options.network_adapter)
 export * as fake_network from "./fake_network.js";
 export { FetchNetworkAdapter };
+export { STATE_VERSION } from "../state.js";
 
 /**
  * Constructor for emulator instances.

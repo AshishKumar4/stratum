@@ -14,6 +14,7 @@ use crate::cpu::cpu;
 use crate::cpu::global_pointers;
 use crate::cpu::memory;
 use crate::cpu_context::CpuContext;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::jit_instructions;
 use crate::opstats;
 use crate::page::Page;
@@ -191,13 +192,13 @@ struct JitState {
     // (faster, but uses much more memory)
     // or a compressed bitmap (likely faster)
     // or HashSet<u32> rather than nested
-    entry_points: HashMap<Page, (u32, HashSet<u16>)>,
-    pages: HashMap<Page, PageInfo>,
+    entry_points: FastMap<Page, (u32, FastSet<u16>)>,
+    pages: FastMap<Page, PageInfo>,
     wasm_table_index_free_list: Vec<WasmTableIndex>,
     compiling: Option<(WasmTableIndex, CompilingPageState)>,
     // How often the host had no compiled module for a page. The page gets that much hotter
     // before it is generated again
-    unavailable: HashMap<Page, u32>,
+    unavailable: FastMap<Page, u32>,
     #[cfg(debug_assertions)]
     wasm_table_index_to_page: HashMap<WasmTableIndex, HashSet<Page>>,
 }
@@ -280,12 +281,12 @@ impl JitState {
         JitState {
             wasm_builder: WasmBuilder::new(),
 
-            entry_points: HashMap::new(),
-            pages: HashMap::new(),
+            entry_points: FastMap::default(),
+            pages: FastMap::default(),
 
             wasm_table_index_free_list: Vec::from_iter(wasm_table_indices),
             compiling: None,
-            unavailable: HashMap::new(),
+            unavailable: FastMap::default(),
 
             #[cfg(debug_assertions)]
             wasm_table_index_to_page: HashMap::new(),
@@ -1090,7 +1091,7 @@ fn jit_analyze_and_generate(
         });
         ctx.entry_points
             .entry(p)
-            .or_insert_with(|| (0, HashSet::new()));
+            .or_insert_with(|| (0, FastSet::default()));
     }
     for &(addr, state) in &entries {
         let code = page_info.get_mut(&Page::page_of(addr)).unwrap();
@@ -2199,7 +2200,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
-        (0, HashSet::new())
+        (0, FastSet::default())
     });
 
     if !is_near_end_of_page(phys_address) {

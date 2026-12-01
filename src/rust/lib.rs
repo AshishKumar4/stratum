@@ -14,6 +14,7 @@ mod codegen;
 mod config;
 mod control_flow;
 mod cpu_context;
+mod fast_hash;
 mod gen;
 mod jit;
 mod jit_instructions;
