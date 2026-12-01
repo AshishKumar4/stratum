@@ -27,10 +27,19 @@ instructions were interpreted in the page before the module was generated, so th
 tell which of the modules that it lacks are worth loading.
 
 The bytes of a module must not depend on the build of the emulator either, or a host loses every
-module that it kept with each build. Generated code refers to memory by address, so everything
-that it refers to has a fixed address in `src/rust/cpu/global_pointers.rs`, below the data of
-the linker (`GLOBAL_BASE` in the Makefile): the cpu state, and the TLB. A static has another
-address with every build. `tools/rust-lld-wrapper` keeps the stack out of that area.
+module that it kept with each build. Generated code refers to memory by address, so what it
+refers to has a fixed address in `src/rust/cpu/global_pointers.rs`, below the data of the linker
+(`GLOBAL_BASE` in the Makefile): the cpu state, and the TLB. A static has another address with
+every build. `tools/rust-lld-wrapper` keeps the stack out of that area.
+
+This holds for the release build with modules of one page (`MAX_PAGES` is 1). Code that spans
+pages has the address of guest RAM in it (`gen_page_switch_check`), which is allocated at run
+time, and a profiling or debug build generates other code. A host finds a module by its exact
+bytes, so a module that does not fit is never run; it is only of no use.
+
+**The saved state has a version** (`STATE_VERSION` in `src/state.js`, exported). Whoever changes
+what `save_state` writes, or what a device expects of it, raises it. A host that keeps states
+across builds names them by it.
 
 **Several cpus** (`src/rust/cpu/smp.rs`, `options.cpu_count`). Up to 8, executed one at a time.
 Each has its own local APIC; interrupts are routed by destination; INIT and startup IPIs work.

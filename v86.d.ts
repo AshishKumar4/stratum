@@ -625,6 +625,9 @@ export interface V86Options {
     parallel1?: boolean;
 }
 
+/** The version of what `save_state` writes. A state of another version cannot be restored. */
+export const STATE_VERSION: number;
+
 export class V86 {
     constructor(options: V86Options);
 

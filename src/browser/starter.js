@@ -28,7 +28,8 @@ import { FS } from "../../lib/filesystem.js";
 // (options.network_adapter)
 export * as fake_network from "./fake_network.js";
 export { FetchNetworkAdapter };
-export { STATE_VERSION } from "../state.js";
+import { STATE_VERSION } from "../state.js";
+export { STATE_VERSION };
 
 /**
  * Constructor for emulator instances.
@@ -1686,6 +1687,7 @@ FileNotFoundError.prototype = Error.prototype;
 if(typeof module !== "undefined" && typeof module.exports !== "undefined")
 {
     module.exports["V86"] = V86;
+    module.exports["STATE_VERSION"] = STATE_VERSION;
 }
 else if(typeof window !== "undefined")
 {

@@ -34,7 +34,7 @@ def main():
     # src/rust/cpu/global_pointers.rs are there. A linker that puts the stack first by default
     # knows this flag. An older one does not know it, and does not put the stack first.
     result = link(args + ["--no-stack-first"])
-    if b"no-stack-first" in result.stderr:
+    if result.returncode != 0 and b"unknown argument" in result.stderr and b"--no-stack-first" in result.stderr:
         result = link(args)
 
     sys.stderr.buffer.write(result.stderr)
