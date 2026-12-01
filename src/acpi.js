@@ -95,11 +95,6 @@ export function ACPI(cpu)
     // ACPI, pmtimer
     io.register_read(0xB008, this, undefined, undefined, function()
     {
-        // SeaBIOS reads this timer all through POST; look for its tables now and then
-        if(!this.dsdt_patched && (++this.dsdt_patch_countdown & 0x3FF) === 0)
-        {
-            this.dsdt_patched = this.patch_dsdt_s5();
-        }
         var value = this.get_timer(v86.microtick()) & 0xFFFFFF;
         return value;
     });
@@ -166,8 +161,6 @@ export function ACPI(cpu)
         }
     });
 
-    this.dsdt_patched = false;
-    this.dsdt_patch_countdown = 0;
 }
 
 ACPI.prototype.timer = function(now)
@@ -232,12 +225,17 @@ ACPI.prototype.get_timer = function(now)
 };
 
 /**
- * Append a \_S5_ object to the DSDT that SeaBIOS built, so that a guest finds the sleep type
- * for soft-off. Returns false until the tables exist.
+ * For a kernel that the emulator loads itself (multiboot): add a \_S5_ object to the DSDT that
+ * SeaBIOS built. SeaBIOS defines \_S5_ in its SSDT, which a small kernel that looks for the
+ * name in the DSDT does not read. A system that interprets the tables must not get this: the
+ * name would be defined twice.
+ *
+ * The object goes into the padding after the DSDT, and only if it fits there: the next table
+ * (the MADT, with the usual layout) follows within a few bytes.
  *
  * RSDP (0xE0000-0xFFFFF, "RSD PTR ") +16 -> RSDT, its entries from +36 -> FACP +40 -> DSDT.
  */
-ACPI.prototype.patch_dsdt_s5 = function()
+ACPI.prototype.add_s5_to_dsdt = function()
 {
     const cpu = this.cpu;
     const signature_at = (addr, signature) =>
@@ -250,28 +248,31 @@ ACPI.prototype.patch_dsdt_s5 = function()
     }
     if(rsdp === 0x100000)
     {
-        return false;
+        return;
     }
 
     const rsdt = cpu.read32s(rsdp + 16) >>> 0;
     if(!signature_at(rsdt, "RSDT"))
     {
-        return false;
+        return;
     }
 
     const rsdt_length = cpu.read32s(rsdt + 4) >>> 0;
+    const tables = [rsdt];
     let dsdt = 0;
     for(let entry = rsdt + 36; entry < rsdt + rsdt_length; entry += 4)
     {
         const table = cpu.read32s(entry) >>> 0;
+        tables.push(table);
         if(signature_at(table, "FACP"))
         {
             dsdt = cpu.read32s(table + 40) >>> 0;
+            tables.push(dsdt, cpu.read32s(table + 36) >>> 0); // and the FACS
         }
     }
     if(!dsdt || !signature_at(dsdt, "DSDT"))
     {
-        return false;
+        return;
     }
 
     const length = cpu.read32s(dsdt + 4) >>> 0;
@@ -280,24 +281,33 @@ ACPI.prototype.patch_dsdt_s5 = function()
 
     if(table.some((_, i) => i >= 36 && s5_name.every((byte, j) => table[i + j] === byte)))
     {
-        return true;
+        return;
     }
 
-    const patched = new Uint8Array(length + 16);
+    // Any sleep type switches the machine off (see the PM1 control register above)
+    const s5 = [
+        0x08, ...s5_name,   // NameOp _S5_
+        0x12, 0x04, 0x02,   // PackageOp, PkgLength, 2 elements
+        0x01, 0x01,         // SLP_TYPa, SLP_TYPb: One
+    ];
+    const end = dsdt + length;
+    const next_table = Math.min(...tables.filter(table => table >= end));
+    const is_free = cpu.read_blob(end, s5.length).every(byte => byte === 0);
+    if(next_table - end < s5.length || !is_free)
+    {
+        dbg_log("ACPI: no room for \\_S5_ after the DSDT at " + h(dsdt), LOG_ACPI);
+        return;
+    }
+
+    const patched = new Uint8Array(length + s5.length);
     patched.set(table);
-    patched.set([
-        0x08, ...s5_name,       // NameOp _S5_
-        0x12, 0x0A, 0x04,       // PackageOp, PkgLength, 4 elements
-        0x0A, 0x05, 0x0A, 0x05, // SLP_TYPa, SLP_TYPb: 5
-        0x0A, 0x05, 0x0A, 0x05, // reserved
-    ], length);
+    patched.set(s5, length);
     new DataView(patched.buffer).setUint32(4, patched.length, true);
     patched[9] = 0;
     patched[9] = -patched.reduce((sum, byte) => sum + byte, 0) & 0xFF;
 
     cpu.write_blob(patched, dsdt);
     dbg_log("ACPI: added \\_S5_ to the DSDT at " + h(dsdt), LOG_ACPI);
-    return true;
 };
 
 ACPI.prototype.get_state = function()

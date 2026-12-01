@@ -1681,9 +1681,9 @@ CPU.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline)
             let info = MULTIBOOT_INFO_MEMORY;
 
             // The BIOS is done: its ACPI tables exist before the kernel looks at them
-            if(cpu.devices.acpi && !cpu.devices.acpi.dsdt_patched)
+            if(cpu.devices.acpi)
             {
-                cpu.devices.acpi.dsdt_patched = cpu.devices.acpi.patch_dsdt_s5();
+                cpu.devices.acpi.add_s5_to_dsdt();
             }
 
             // mem_lower and mem_upper, in kilobytes

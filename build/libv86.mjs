@@ -1615,7 +1615,6 @@ function ACPI(cpu) {
   }), io.register_write(45060, this, void 0, function(value) {
     "" + h(value), 262144, this.status = value, value & 8192 && ("" + (value >> 10 & 7), 262144, this.cpu.bus.send("acpi-power-off"));
   }), io.register_read(45064, this, void 0, void 0, function() {
-    !this.dsdt_patched && (++this.dsdt_patch_countdown & 1023) === 0 && (this.dsdt_patched = this.patch_dsdt_s5());
     var value = this.get_timer(v86.microtick()) & 16777215;
     return value;
   }), io.register_read(45024, this, function() {
@@ -1636,7 +1635,7 @@ function ACPI(cpu) {
     "" + h(value), 262144, this.gpe[3] = value;
   }), io.register_write(178, this, function(value) {
     "" + h(value), 262144, value === 241 ? (this.status |= 1, 262144, void 0) : value === 240 && (this.status &= -2, 262144, void 0);
-  }), this.dsdt_patched = !1, this.dsdt_patch_countdown = 0;
+  });
 }
 ACPI.prototype.timer = function(now) {
   var timer = this.get_timer(now), highest_bit_changed = ((timer ^ this.last_timer) & 1 << 23) !== 0;
@@ -1646,45 +1645,43 @@ ACPI.prototype.get_timer = function(now) {
   let t = Math.round(now * (PMTIMER_FREQ_SECONDS / 1e3));
   return t === this.timer_last_value ? this.timer_imprecision_offset < PMTIMER_FREQ_SECONDS / 1e3 && this.timer_imprecision_offset++ : (t > this.timer_last_value, this.timer_last_value + this.timer_imprecision_offset <= t ? (this.timer_imprecision_offset = 0, this.timer_last_value = t) : ("" + t + this.timer_last_value + this.timer_imprecision_offset, 262144, void 0)), this.timer_last_value + this.timer_imprecision_offset;
 };
-ACPI.prototype.patch_dsdt_s5 = function() {
+ACPI.prototype.add_s5_to_dsdt = function() {
   let cpu = this.cpu, signature_at = (addr, signature) => Array.from(signature).every((c, i) => cpu.read8(addr + i) === c.charCodeAt(0)), rsdp = 917504;
   for (; rsdp < 1048576 && !signature_at(rsdp, "RSD PTR "); )
     rsdp += 16;
   if (rsdp === 1048576)
-    return !1;
+    return;
   let rsdt = cpu.read32s(rsdp + 16) >>> 0;
   if (!signature_at(rsdt, "RSDT"))
-    return !1;
-  let rsdt_length = cpu.read32s(rsdt + 4) >>> 0, dsdt = 0;
+    return;
+  let rsdt_length = cpu.read32s(rsdt + 4) >>> 0, tables = [rsdt], dsdt = 0;
   for (let entry = rsdt + 36; entry < rsdt + rsdt_length; entry += 4) {
     let table2 = cpu.read32s(entry) >>> 0;
-    signature_at(table2, "FACP") && (dsdt = cpu.read32s(table2 + 40) >>> 0);
+    tables.push(table2), signature_at(table2, "FACP") && (dsdt = cpu.read32s(table2 + 40) >>> 0, tables.push(dsdt, cpu.read32s(table2 + 36) >>> 0));
   }
   if (!dsdt || !signature_at(dsdt, "DSDT"))
-    return !1;
+    return;
   let length = cpu.read32s(dsdt + 4) >>> 0, table = cpu.read_blob(dsdt, length), s5_name = [95, 83, 53, 95];
   if (table.some((_, i) => i >= 36 && s5_name.every((byte, j) => table[i + j] === byte)))
-    return !0;
-  let patched = new Uint8Array(length + 16);
-  return patched.set(table), patched.set([
+    return;
+  let s5 = [
     8,
     ...s5_name,
     // NameOp _S5_
     18,
-    10,
     4,
-    // PackageOp, PkgLength, 4 elements
-    10,
-    5,
-    10,
-    5,
-    // SLP_TYPa, SLP_TYPb: 5
-    10,
-    5,
-    10,
-    5
-    // reserved
-  ], length), new DataView(patched.buffer).setUint32(4, patched.length, !0), patched[9] = 0, patched[9] = -patched.reduce((sum, byte) => sum + byte, 0) & 255, cpu.write_blob(patched, dsdt), "" + h(dsdt), 262144, !0;
+    2,
+    // PackageOp, PkgLength, 2 elements
+    1,
+    1
+    // SLP_TYPa, SLP_TYPb: One
+  ], end = dsdt + length, next_table = Math.min(...tables.filter((table2) => table2 >= end)), is_free = cpu.read_blob(end, s5.length).every((byte) => byte === 0);
+  if (next_table - end < s5.length || !is_free) {
+    "" + h(dsdt), 262144;
+    return;
+  }
+  let patched = new Uint8Array(length + s5.length);
+  patched.set(table), patched.set(s5, length), new DataView(patched.buffer).setUint32(4, patched.length, !0), patched[9] = 0, patched[9] = -patched.reduce((sum, byte) => sum + byte, 0) & 255, cpu.write_blob(patched, dsdt), "" + h(dsdt), 262144;
 };
 ACPI.prototype.get_state = function() {
   var state = [];
@@ -9218,7 +9215,7 @@ CPU23.prototype.load_multiboot_option_rom = function(buffer, initrd, cmdline) {
       return 0;
     }, function() {
       let multiboot_data = 31744 + MULTIBOOT_INFO_STRUCT_LEN, info = MULTIBOOT_INFO_MEMORY;
-      if (cpu.devices.acpi && !cpu.devices.acpi.dsdt_patched && (cpu.devices.acpi.dsdt_patched = cpu.devices.acpi.patch_dsdt_s5()), cpu.write32(31748, 640), cpu.write32(31752, cpu.guest_memory_size - 1048576 >>> 10), cmdline) {
+      if (cpu.devices.acpi && cpu.devices.acpi.add_s5_to_dsdt(), cpu.write32(31748, 640), cpu.write32(31752, cpu.guest_memory_size - 1048576 >>> 10), cmdline) {
         info |= MULTIBOOT_INFO_CMDLINE, cpu.write32(31760, multiboot_data), cmdline += "\0";
         let cmdline_utf8 = new TextEncoder().encode(cmdline);
         cpu.write_blob(cmdline_utf8, multiboot_data), multiboot_data += cmdline_utf8.length;
