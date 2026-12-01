@@ -650,7 +650,10 @@ CPU.prototype.wasm_patch = function()
     // A host that schedules the cpu itself (options.yield) limits each run of it with this,
     // in instructions plus the extra work that some of them are (see count_work in cpu.rs)
     this.set_main_loop_work = get_import("set_main_loop_work");
-    this.get_extra_work_ptr = get_import("get_extra_work_ptr");
+    // Such a host keeps the clock in the cpu while it runs (see clock_begin in cpu.rs)
+    this.clock_begin = get_import("clock_begin");
+    this.clock_now = get_import("clock_now");
+    this.clock_end = get_import("clock_end");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");

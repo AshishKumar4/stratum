@@ -1,6 +1,6 @@
 // See Intel's System Programming Guide
 
-use crate::cpu::{cpu::js, global_pointers::acpi_enabled, ioapic, smp};
+use crate::cpu::{cpu, global_pointers::acpi_enabled, ioapic, smp};
 use std::sync::{Mutex, MutexGuard};
 
 const APIC_LOG_VERBOSE: bool = false;
@@ -264,7 +264,7 @@ fn read32_internal(apic: &mut Apic, addr: u32) -> u32 {
         },
 
         0x390 => {
-            let now = unsafe { js::microtick() };
+            let now = unsafe { cpu::microtick() };
             if apic.timer_last_tick > now {
                 // should only happen after restore_state
                 dbg_log!("warning: APIC last_tick is in the future, resetting");
@@ -478,7 +478,7 @@ fn write32_internal(apics: &mut Apics, current: usize, addr: u32, value: u32) {
             }
             apic.timer_initial_count = value;
             apic.timer_current_count = value;
-            apic.timer_last_tick = unsafe { js::microtick() };
+            apic.timer_last_tick = unsafe { cpu::microtick() };
         },
 
         0x390 => {

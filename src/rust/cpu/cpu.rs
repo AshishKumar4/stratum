@@ -3427,7 +3427,7 @@ pub unsafe fn set_main_loop_work(work: u32) { MAIN_LOOP_WORK = work }
 unsafe fn run_main_loop() -> f64 {
     profiler::stat_increment(stat::MAIN_LOOP);
 
-    let start = js::microtick();
+    let start = microtick();
     let start_work = work();
     let multiple_cpus = smp::cpu_count() > 1;
 
@@ -3465,7 +3465,7 @@ unsafe fn run_main_loop() -> f64 {
             return 0.0;
         }
 
-        let now = js::microtick();
+        let now = microtick();
         let t = js::run_hardware_timers(*acpi_enabled, now);
         handle_irqs();
         if multiple_cpus {
@@ -4494,7 +4494,7 @@ pub unsafe fn set_tsc(low: u32, high: u32) {
 
 #[no_mangle]
 pub unsafe fn read_tsc() -> u64 {
-    let value = (js::microtick() * TSC_RATE) as u64 - tsc_offset;
+    let value = (microtick() * TSC_RATE) as u64 - tsc_offset;
 
     if !TSC_ENABLE_IMPRECISE_BROWSER_WORKAROUND {
         return value;
@@ -4772,8 +4772,58 @@ pub unsafe fn count_work(instructions: u32) { EXTRA_WORK = EXTRA_WORK.wrapping_a
 #[inline]
 unsafe fn work() -> u32 { (*instruction_counter).wrapping_add(EXTRA_WORK) }
 
+/// The clock of such a host for one run of the cpu, from clock_begin to clock_end. The time
+/// moves with the work that the cpu does, at the rate that the host measured. It slows down as
+/// it gets ahead of the real time that the host knows, and stops `max_ahead` beyond it. Reading
+/// the time is then no call into JavaScript: a guest that reads a timer in a loop made tens of
+/// millions of them per second.
+static mut CLOCK_RUNS: bool = false;
+static mut CLOCK_NOW: f64 = 0.0;
+static mut CLOCK_REAL: f64 = 0.0;
+static mut CLOCK_MAX_AHEAD: f64 = 0.0;
+static mut CLOCK_MS_PER_WORK: f64 = 0.0;
+static mut CLOCK_LAST_WORK: u32 = 0;
+static mut CLOCK_WORK_DONE: f64 = 0.0;
+
+/// All times in milliseconds.
 #[no_mangle]
-pub unsafe fn get_extra_work_ptr() -> u32 { &raw mut EXTRA_WORK as u32 }
+pub unsafe fn clock_begin(now: f64, real: f64, ms_per_work: f64, max_ahead: f64) {
+    CLOCK_RUNS = true;
+    CLOCK_NOW = now;
+    CLOCK_REAL = real;
+    CLOCK_MS_PER_WORK = ms_per_work;
+    CLOCK_MAX_AHEAD = max_ahead;
+    CLOCK_LAST_WORK = work();
+    CLOCK_WORK_DONE = 0.0;
+}
+
+#[no_mangle]
+pub unsafe fn clock_now() -> f64 {
+    let work = work();
+    let difference = work.wrapping_sub(CLOCK_LAST_WORK);
+    // The counter wraps, which is a small step. A reset of the cpu starts it again, which is not
+    let done = if difference < 0x8000_0000 { difference as f64 } else { 0.0 };
+    CLOCK_LAST_WORK = work;
+    CLOCK_WORK_DONE += done;
+    let slew = f64::max(1.0 - (CLOCK_NOW - CLOCK_REAL) / CLOCK_MAX_AHEAD, 0.0);
+    CLOCK_NOW = f64::min(
+        CLOCK_NOW + done * CLOCK_MS_PER_WORK * slew,
+        f64::max(CLOCK_NOW, CLOCK_REAL + CLOCK_MAX_AHEAD),
+    );
+    CLOCK_NOW
+}
+
+/// Returns the work that the cpu did since clock_begin.
+#[no_mangle]
+pub unsafe fn clock_end() -> f64 {
+    clock_now();
+    CLOCK_RUNS = false;
+    CLOCK_WORK_DONE
+}
+
+/// The time of the emulated hardware, in milliseconds.
+#[inline]
+pub unsafe fn microtick() -> f64 { if CLOCK_RUNS { clock_now() } else { js::microtick() } }
 
 /// A call into a device in JavaScript costs about as much as this many instructions
 pub const DEVICE_ACCESS_WORK: u32 = 16;

@@ -35,6 +35,9 @@ interface as the IDE disks.
 - `options.yield(idle_ms, resume)`: called after each run of the cpu.
 - `cpu.set_main_loop_work(n)`: a run ends after `n` instructions. Repeated string instructions,
   device accesses and paging count as several (`count_work` in `src/rust/cpu/cpu.rs`).
+- `cpu.clock_begin(now, real, ms_per_work, max_ahead)`, `cpu.clock_now()`, `cpu.clock_end()`: the
+  clock for one run of the cpu. It moves with the work done and needs no call into JavaScript.
+  `options.microtick` gives the time outside a run.
 
 **Other host options**: `screen_adapter`, `network_adapter`, disks that the host stores (any
 object with the buffer interface), video memory saved in chunks
