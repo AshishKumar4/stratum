@@ -74,6 +74,9 @@ fn codegen_finalize(
 pub struct UnitDescription {
     key_low: u32,
     key_high: u32,
+    /// How many instructions the interpreter executed in the page before this module was
+    /// generated: what a host that had the module would have run as compiled code
+    interpreted: u32,
     entry_point_count: u32,
     entry_points: [u16; 0x1000],
 }
@@ -81,6 +84,7 @@ pub struct UnitDescription {
 static mut UNIT_DESCRIPTION: UnitDescription = UnitDescription {
     key_low: 0,
     key_high: 0,
+    interpreted: 0,
     entry_point_count: 0,
     entry_points: [0; 0x1000],
 };
@@ -883,6 +887,7 @@ fn jit_analyze_and_generate(
     cs_offset: u32,
     state_flags: CachedStateFlags,
     key: u64,
+    interpreted: u32,
 ) {
     let page = Page::page_of(phys_entry_point);
 
@@ -935,6 +940,7 @@ fn jit_analyze_and_generate(
     unsafe {
         UNIT_DESCRIPTION.key_low = key as u32;
         UNIT_DESCRIPTION.key_high = (key >> 32) as u32;
+        UNIT_DESCRIPTION.interpreted = interpreted;
         UNIT_DESCRIPTION.entry_point_count = page_offsets.len() as u32;
         UNIT_DESCRIPTION.entry_points[..page_offsets.len()].copy_from_slice(&page_offsets);
     }
@@ -2218,6 +2224,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
         }
         // only try generating if we're in the correct address space
         if cpu::translate_address_read_no_side_effects(virt_address) == Ok(phys_address) {
+            let interpreted = *hotness;
             *hotness = 0;
 
             let key = key.unwrap_or_else(|| unit_key(page, state_flags, cs_offset));
@@ -2236,7 +2243,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
                     .filter(|&&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32)),
             );
 
-            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key)
+            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key, interpreted)
         }
         else {
             profiler::stat_increment(stat::COMPILE_WRONG_ADDRESS_SPACE);

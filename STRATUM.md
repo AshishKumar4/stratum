@@ -22,7 +22,9 @@ one page and takes its wasm table index as an argument, so its bytes depend only
 host that cannot compile WebAssembly at run time compiles the modules of an earlier run when it
 loads, and the JIT finds them again by content. The host also returns the entry points that an
 earlier run found in a page, so that the same module is generated. A page whose module the host
-has is compiled when it first runs, not when it is hot again.
+has is compiled when it first runs, not when it is hot again. `find` is told how many
+instructions were interpreted in the page before the module was generated, so that a host can
+tell which of the modules that it lacks are worth loading.
 
 **Several cpus** (`src/rust/cpu/smp.rs`, `options.cpu_count`). Up to 8, executed one at a time.
 Each has its own local APIC; interrupts are routed by destination; INIT and startup IPIs work.

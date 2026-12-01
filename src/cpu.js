@@ -2153,9 +2153,9 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
         // earlier runs generated, compiled when its code was loaded. The same code generates
         // the same module; for one it does not have, the page stays interpreted, and the host
         // may keep the bytes for its next load.
-        const unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 3);
-        const entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 12, unit[2]);
-        const module = this.jit_modules.find(code, unit[0], unit[1], entry_points);
+        const unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 4);
+        const entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 16, unit[3]);
+        const module = this.jit_modules.find(code, unit[0], unit[1], entry_points, unit[2]);
 
         if(!module)
         {

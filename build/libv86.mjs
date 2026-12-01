@@ -9358,7 +9358,7 @@ CPU23.prototype.codegen_finalize = function(wasm_table_index, start, state_flags
   ptr >>>= 0, len >>>= 0, wasm_table_index >= 0 && wasm_table_index < WASM_TABLE_SIZE;
   let code = new Uint8Array(this.wasm_memory.buffer, ptr, len);
   if (this.jit_modules) {
-    let unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 3), entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 12, unit[2]), module2 = this.jit_modules.find(code, unit[0], unit[1], entry_points);
+    let unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 4), entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 16, unit[3]), module2 = this.jit_modules.find(code, unit[0], unit[1], entry_points, unit[2]);
     if (!module2)
       return FINALIZE_UNAVAILABLE;
     let f = new WebAssembly.Instance(module2, { e: this.jit_imports }).exports.f;
