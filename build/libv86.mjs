@@ -8835,7 +8835,7 @@ function make_linux_boot_rom(real_mode_segment, heap_end) {
 }
 
 // src/cpu.js
-var RAM_PAGE_SIZE = 4096, RAM_PINNED_PAGES = 1048576 / RAM_PAGE_SIZE, RAM_SIZE_MAX = 3758096384, FINALIZE_PENDING = 0, FINALIZE_DONE = 1, FINALIZE_UNAVAILABLE = 2;
+var RAM_PAGE_SIZE = 4096, RAM_PINNED_PAGES = 1048576 / RAM_PAGE_SIZE, VIDEO_CHUNK_SIZE = 65536, RAM_SIZE_MAX = 3758096384, FINALIZE_PENDING = 0, FINALIZE_DONE = 1, FINALIZE_UNAVAILABLE = 2;
 function CPU23(bus, wm, stop_idling) {
   this.stop_idling = stop_idling, this.wm = wm, this.wasm_patch(), this.create_jit_imports();
   let memory = this.wm.exports.memory;
@@ -8926,7 +8926,7 @@ CPU23.prototype.video_memory_unsaved = function() {
   return new Uint16Array(
     this.wasm_memory.buffer,
     this.svga_unsaved_bitmap(),
-    this.devices.vga.vga_memory_size / RAM_PAGE_SIZE
+    this.devices.vga.vga_memory_size / VIDEO_CHUNK_SIZE
   );
 };
 CPU23.prototype.video_memory_mark_unsaved = function() {
@@ -8938,14 +8938,14 @@ CPU23.prototype.video_memory_save_changed = function(store, max_chunks) {
     if (unsaved[chunk]) {
       if (saved === max_chunks)
         return !1;
-      unsaved[chunk] = 0, store(chunk, memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE)), saved++;
+      unsaved[chunk] = 0, store(chunk, memory.subarray(chunk * VIDEO_CHUNK_SIZE, (chunk + 1) * VIDEO_CHUNK_SIZE)), saved++;
     }
   return !0;
 };
 CPU23.prototype.video_memory_restore = function(load) {
   let unsaved = this.video_memory_unsaved(), memory = this.devices.vga.svga_memory;
   for (let chunk = 0; chunk < unsaved.length; chunk++) {
-    let into = memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE);
+    let into = memory.subarray(chunk * VIDEO_CHUNK_SIZE, (chunk + 1) * VIDEO_CHUNK_SIZE);
     load(chunk, into) || into.fill(0), unsaved[chunk] = 0;
   }
   this.svga_mark_dirty();

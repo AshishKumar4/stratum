@@ -85,8 +85,9 @@ const FRAME_STALE: u8 = 1 << 3;
 
 /// A host takes this many pages to store before it has to make them durable
 /// (`ram_writes_synced`). Until then, eviction leaves pages with unsaved
-/// content where they are.
-const WRITES_PER_SYNC: u32 = 256;
+/// content where they are. A host that stores neighbours together may have
+/// to write a whole group of them for each.
+const WRITES_PER_SYNC: u32 = 64;
 
 /// What it costs the host to load a page from the store and to store one,
 /// in instructions (see cpu::count_work): about 0.03 and 0.05 ms.

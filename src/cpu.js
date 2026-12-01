@@ -62,6 +62,8 @@ import { BusConnector } from "./bus.js";
 // Guest RAM is paged in pages of this size (see src/rust/cpu/ram.rs)
 const RAM_PAGE_SIZE = 0x1000;
 const RAM_PINNED_PAGES = 0x100000 / RAM_PAGE_SIZE;
+// Video memory is saved in chunks of this size (see src/rust/cpu/vga.rs)
+const VIDEO_CHUNK_SIZE = 0x10000;
 // Guest RAM ends below the PCI memory window, which starts with the VGA framebuffer at 0xE0000000
 const RAM_SIZE_MAX = 0xE0000000;
 
@@ -455,7 +457,7 @@ CPU.prototype.ram_restore_from_store = function(stored_pages)
 CPU.prototype.video_memory_unsaved = function()
 {
     return new Uint16Array(this.wasm_memory.buffer, this.svga_unsaved_bitmap(),
-        this.devices.vga.vga_memory_size / RAM_PAGE_SIZE);
+        this.devices.vga.vga_memory_size / VIDEO_CHUNK_SIZE);
 };
 
 CPU.prototype.video_memory_mark_unsaved = function()
@@ -487,7 +489,7 @@ CPU.prototype.video_memory_save_changed = function(store, max_chunks)
                 return false;
             }
             unsaved[chunk] = 0;
-            store(chunk, memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE));
+            store(chunk, memory.subarray(chunk * VIDEO_CHUNK_SIZE, (chunk + 1) * VIDEO_CHUNK_SIZE));
             saved++;
         }
     }
@@ -507,7 +509,7 @@ CPU.prototype.video_memory_restore = function(load)
 
     for(let chunk = 0; chunk < unsaved.length; chunk++)
     {
-        const into = memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE);
+        const into = memory.subarray(chunk * VIDEO_CHUNK_SIZE, (chunk + 1) * VIDEO_CHUNK_SIZE);
         if(!load(chunk, into))
         {
             into.fill(0);

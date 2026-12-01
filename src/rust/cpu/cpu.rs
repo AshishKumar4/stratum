@@ -833,11 +833,9 @@ unsafe fn deliver_interrupt(interrupt_nr: i32, is_software_int: bool, error_code
             panic!("Unimplemented: #GP handler");
         }
 
-        let descriptor_address = return_on_pagefault!(translate_address_system_read(
+        let descriptor = InterruptDescriptor::of_u64(return_on_pagefault!(read_descriptor(
             *idtr_offset + (interrupt_nr << 3)
-        ));
-
-        let descriptor = InterruptDescriptor::of_u64(memory::read64s(descriptor_address) as u64);
+        )));
 
         let mut offset = descriptor.offset();
         let selector = descriptor.selector() as i32;
@@ -2704,11 +2702,23 @@ pub unsafe fn lookup_segment_selector(
 
     let descriptor_address = selector.descriptor_offset() as i32 + table_offset as i32;
 
-    let descriptor = SegmentDescriptor::of_u64(memory::read64s(translate_address_system_read(
-        descriptor_address,
-    )?) as u64);
+    let descriptor = SegmentDescriptor::of_u64(read_descriptor(descriptor_address)?);
 
     Ok(Ok((descriptor, descriptor_address)))
+}
+
+/// The eight bytes of an entry of a descriptor table. An entry may lie across two pages, and
+/// their frames are not next to each other in the host.
+unsafe fn read_descriptor(address: i32) -> OrPageFault<u64> {
+    if address & 0xFFF <= 0x1000 - 8 {
+        return Ok(memory::read64s(translate_address_system_read(address)?) as u64);
+    }
+    let mut descriptor = 0;
+    for i in 0..8 {
+        let byte = memory::read8(translate_address_system_read(address.wrapping_add(i))?);
+        descriptor |= (byte as u64) << (8 * i);
+    }
+    Ok(descriptor)
 }
 
 #[inline(never)]

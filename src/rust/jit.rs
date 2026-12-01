@@ -882,6 +882,7 @@ fn jit_analyze_and_generate(
     phys_entry_point: u32,
     cs_offset: u32,
     state_flags: CachedStateFlags,
+    key: u64,
 ) {
     let page = Page::page_of(phys_entry_point);
 
@@ -931,7 +932,6 @@ fn jit_analyze_and_generate(
     let mut page_offsets: Vec<u16> = entry_points.iter().copied().collect();
     page_offsets.sort_unstable();
 
-    let key = unit_key(page, state_flags, cs_offset);
     unsafe {
         UNIT_DESCRIPTION.key_low = key as u32;
         UNIT_DESCRIPTION.key_high = (key >> 32) as u32;
@@ -2204,8 +2204,13 @@ pub fn jit_increase_hotness_and_maybe_compile(
     // Code that a host compiled in an earlier run was hot then: it is not interpreted until
     // it is hot again. This matters where the host loads its modules anew or pages memory,
     // which takes the compiled code of a page with it
-    if is_new && *hotness < threshold && host_knows_unit(unit_key(page, state_flags, cs_offset)) {
-        *hotness = threshold;
+    let mut key = None;
+    if is_new && *hotness < threshold {
+        let new_key = unit_key(page, state_flags, cs_offset);
+        key = Some(new_key);
+        if host_knows_unit(new_key) {
+            *hotness = threshold;
+        }
     }
     if *hotness >= threshold {
         if is_compiling {
@@ -2215,7 +2220,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
         if cpu::translate_address_read_no_side_effects(virt_address) == Ok(phys_address) {
             *hotness = 0;
 
-            let key = unit_key(page, state_flags, cs_offset);
+            let key = key.unwrap_or_else(|| unit_key(page, state_flags, cs_offset));
             let mut known = [0u16; 0x1000];
             let known_count = unsafe {
                 unsafe_jit::jit_known_entry_points(
@@ -2231,7 +2236,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
                     .filter(|&&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32)),
             );
 
-            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags)
+            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key)
         }
         else {
             profiler::stat_increment(stat::COMPILE_WRONG_ADDRESS_SPACE);

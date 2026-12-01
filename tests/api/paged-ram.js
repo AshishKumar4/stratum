@@ -44,6 +44,8 @@ const options = () => ({
         {
             counts.stores++;
             stored.set(page, bytes.slice());
+            // This store is durable at once
+            emulator.v86.cpu.ram_writes_synced();
         },
     },
     filesystem: {},
@@ -52,9 +54,6 @@ const options = () => ({
 });
 
 let emulator = new V86({ ...options(), autostart: true });
-
-// This store is durable at once
-const synced = setInterval(() => emulator.v86?.cpu.ram_writes_synced(), 1);
 
 emulator.bus.register("emulator-started", function()
 {
@@ -160,6 +159,6 @@ emulator.serial0_send("echo again $(md5sum /tmp/blob)\n");
 const again = await line_with("again ");
 
 console.error("%d ms in all", Date.now() - started);
-clearInterval(synced);
 await emulator.destroy();
-if(sum.slice(4) !== again.slice(6)) fail("the memory of the checkpoint is not what the guest had: " + sum + " / " + again);
+const checksum = l => /^[0-9a-f]{32} /.exec(l.slice(l.indexOf(" ") + 1))?.[0];
+if(!checksum(sum) || checksum(sum) !== checksum(again)) fail("the memory of the checkpoint is not what the guest had: " + sum + " / " + again);

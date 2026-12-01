@@ -25,6 +25,7 @@
     "demo": "bun run stratum/demo/server.ts"
   },
   "devDependencies": {
+    "binaryen": "^132.0.0",
     "esbuild": "^0.25.0"
   }
 }
