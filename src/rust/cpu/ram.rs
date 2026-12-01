@@ -1,10 +1,15 @@
-//! Guest RAM, paged in 64 KiB extents.
+//! Guest RAM, paged.
 //!
-//! The guest sees `logical` bytes of RAM. The host keeps a pool of 64 KiB slots
+//! The guest sees `logical` bytes of RAM. The host keeps a pool of 4 KiB frames
 //! in wasm linear memory starting at `memory::mem8`. When the pool is as large
-//! as the logical size, every extent lives at its own offset and this module
-//! does no work after startup. When the pool is smaller, extents are loaded
+//! as the logical size, every page lives at its own offset and this module
+//! does no work after startup. When the pool is smaller, pages are loaded
 //! from and written to a backing store on demand.
+//!
+//! A frame holds one page of the guest, not more: a guest uses few of the pages
+//! that lie next to each other. With units of 64 KiB, a desktop Linux had used
+//! 2 of 16 pages when a unit left the pool, and the pool held an eighth of
+//! what it could.
 //!
 //! Two kinds of address exist in the emulator:
 //!
@@ -19,17 +24,17 @@
 //! than the logical size.
 //!
 //! Eviction rules. A host address stays valid while any of these holds for its
-//! extent, so code may keep one across further translations:
+//! page, so code may keep one across further translations:
 //!
-//! - a TLB entry maps into the extent,
+//! - a TLB entry maps into the page,
 //! - `host()` returned it since the last safe point,
-//! - the extent is pinned (the first megabyte).
+//! - the page is pinned (the first megabyte).
 //!
-//! Instruction execution never evicts. It takes a free slot, and when only the
+//! Instruction execution never evicts. It takes a free frame, and when only the
 //! reserve is left it abandons the instruction the way a page fault does; the
 //! main loop refills the free list at the next safe point and the instruction
 //! runs again. Interrupt delivery and device access cannot be abandoned. They
-//! use the reserve and, when that is empty, evict extents that no TLB entry
+//! use the reserve and, when that is empty, evict pages that no TLB entry
 //! maps and that were not touched since the last safe point.
 //!
 //! A safe point is a moment when no host address is live: between two units of
@@ -47,70 +52,69 @@ use std::ptr;
 mod ext {
     #[link(wasm_import_module = "env")]
     extern "C" {
-        /// Copy the stored extent into wasm memory at `ptr`. Returns 0 when the
-        /// store holds nothing for it (the extent reads as zeros).
-        pub fn ram_load(extent: u32, ptr: u32) -> i32;
-        /// Persist the 64 KiB at `ptr` as the content of `extent`.
-        pub fn ram_store(extent: u32, ptr: u32);
+        /// Copy the stored page into wasm memory at `ptr`. Returns 0 when the
+        /// store holds nothing for it (the page reads as zeros).
+        pub fn ram_load(page: u32, ptr: u32) -> i32;
+        /// Persist the page at `ptr`.
+        pub fn ram_store(page: u32, ptr: u32);
     }
 }
 
-pub const EXTENT_SHIFT: u32 = 16;
-pub const EXTENT_SIZE: u32 = 1 << EXTENT_SHIFT;
-const PAGES_PER_EXTENT: u32 = EXTENT_SIZE >> 12;
-const MAX_EXTENTS: usize = 1 << (32 - EXTENT_SHIFT);
+pub const PAGE_SHIFT: u32 = 12;
+pub const PAGE_SIZE: u32 = 1 << PAGE_SHIFT;
+const MAX_PAGES: usize = 1 << (32 - PAGE_SHIFT);
 
 /// The first megabyte never moves: BIOS data, the VGA window and the option
 /// ROMs are addressed directly by device code.
-const PINNED_EXTENTS: u32 = 0x100000 >> EXTENT_SHIFT;
-const VGA_FIRST_EXTENT: u32 = 0xA0000 >> EXTENT_SHIFT;
-const VGA_END_EXTENT: u32 = 0xC0000 >> EXTENT_SHIFT;
+const PINNED_PAGES: u32 = 0x100000 >> PAGE_SHIFT;
+const VGA_FIRST_PAGE: u32 = 0xA0000 >> PAGE_SHIFT;
+const VGA_END_PAGE: u32 = 0xC0000 >> PAGE_SHIFT;
 
-/// Free slots kept back for interrupt delivery and device access.
-const RESERVE: u32 = 32;
-/// How many slots those free at once when the reserve is used up. Each may be
+/// Free frames kept back for interrupt delivery and device access.
+const RESERVE: u32 = 256;
+/// How many frames those free at once when the reserve is used up. Each may be
 /// a write to the store that the host cannot make durable before they return.
-const COMMITTED_REFILL: u32 = 8;
-/// The safe point refills the free list up to this many slots above the reserve.
-const REFILL: u32 = 64;
+const COMMITTED_REFILL: u32 = 64;
+/// The safe point refills the free list up to this many frames above the reserve.
+const REFILL: u32 = 512;
 
-const SLOT_USED: u8 = 1 << 0;
-const SLOT_DIRTY: u8 = 1 << 1;
-const SLOT_REFERENCED: u8 = 1 << 2;
-const SLOT_STALE: u8 = 1 << 3;
+const FRAME_USED: u8 = 1 << 0;
+const FRAME_DIRTY: u8 = 1 << 1;
+const FRAME_REFERENCED: u8 = 1 << 2;
+const FRAME_STALE: u8 = 1 << 3;
 
-/// A host takes this many extents to store before it has to make them durable
-/// (`ram_writes_synced`). Until then, eviction leaves extents with unsaved
+/// A host takes this many pages to store before it has to make them durable
+/// (`ram_writes_synced`). Until then, eviction leaves pages with unsaved
 /// content where they are.
-const WRITES_PER_SYNC: u32 = 16;
+const WRITES_PER_SYNC: u32 = 256;
 
-/// What it costs the host to load an extent from the store and to store one,
-/// in instructions (see cpu::count_work): about 0.2 and 0.4 ms.
-const LOAD_WORK: u32 = 2000;
-const STORE_WORK: u32 = 4000;
+/// What it costs the host to load a page from the store and to store one,
+/// in instructions (see cpu::count_work): about 0.03 and 0.05 ms.
+const LOAD_WORK: u32 = 300;
+const STORE_WORK: u32 = 500;
 
-const NOT_RESIDENT: u16 = 0;
+const NOT_RESIDENT: u32 = 0;
 
-/// Slot index plus one for every extent, or `NOT_RESIDENT`.
-static mut EXTENT_SLOT: [u16; MAX_EXTENTS] = [NOT_RESIDENT; MAX_EXTENTS];
-/// One bit per extent: the backing store holds content for it.
-static mut EXTENT_STORED: [u8; MAX_EXTENTS / 8] = [0; MAX_EXTENTS / 8];
+/// Frame index plus one for every page of the guest, or `NOT_RESIDENT`.
+static mut PAGE_FRAME: Vec<u32> = Vec::new();
+/// One bit per page: the backing store holds content for it.
+static mut PAGE_STORED: [u8; MAX_PAGES / 8] = [0; MAX_PAGES / 8];
 
-static mut SLOT_EXTENT: Vec<u32> = Vec::new();
-static mut SLOT_FLAGS: Vec<u8> = Vec::new();
-static mut SLOT_EPOCH: Vec<u32> = Vec::new();
-/// The pages of the extent in a slot that the guest has used since it was loaded, one bit each.
-static mut SLOT_PAGES_USED: Vec<u16> = Vec::new();
-/// Scratch for eviction: slots that a TLB entry maps into.
-static mut SLOT_IN_TLB: Vec<u8> = Vec::new();
+static mut FRAME_PAGE: Vec<u32> = Vec::new();
+static mut FRAME_FLAGS: Vec<u8> = Vec::new();
+static mut FRAME_EPOCH: Vec<u32> = Vec::new();
+/// Scratch for eviction: frames that a TLB entry maps into.
+static mut FRAME_IN_TLB: Vec<u8> = Vec::new();
 
-static mut LOGICAL_EXTENTS: u32 = 0;
-static mut POOL_SLOTS: u32 = 0;
-/// The pool is smaller than the guest's RAM, so extents compete for slots.
+static mut LOGICAL_PAGES: u32 = 0;
+static mut POOL_FRAMES: u32 = 0;
+/// The pool is smaller than the guest's RAM, so pages compete for frames.
 static mut OVERCOMMITTED: bool = false;
-static mut FREE_SLOTS: u32 = 0;
+static mut FREE_FRAMES: u32 = 0;
 static mut FREE_SCAN: u32 = 0;
 static mut CLOCK_HAND: u32 = 0;
+/// Where `ram_take_dirty` goes on.
+static mut DIRTY_CURSOR: u32 = 0;
 static mut EPOCH: u32 = 1;
 static mut REFILL_REQUESTED: bool = false;
 static mut WRITES_SINCE_SYNC: u32 = 0;
@@ -121,90 +125,88 @@ static mut IN_MAIN_LOOP: bool = false;
 
 #[repr(C)]
 pub struct Stats {
-    pub pool_slots: u32,
-    pub free_slots: u32,
-    pub dirty_slots: u32,
+    pub pool_frames: u32,
+    pub free_frames: u32,
+    pub dirty_frames: u32,
     pub loads: u32,
     pub zero_fills: u32,
     pub evictions: u32,
     pub evictions_written: u32,
     pub restarts: u32,
     pub tlb_flushes: u32,
-    /// Of the pages of the extents that left the pool, how many the guest had used
-    pub evicted_pages_used: u32,
     /// Pages with compiled code that left the pool: their code is generated again
     pub evicted_code_pages: u32,
 }
 
 static mut STATS: Stats = Stats {
-    pool_slots: 0,
-    free_slots: 0,
-    dirty_slots: 0,
+    pool_frames: 0,
+    free_frames: 0,
+    dirty_frames: 0,
     loads: 0,
     zero_fills: 0,
     evictions: 0,
     evictions_written: 0,
     restarts: 0,
     tlb_flushes: 0,
-    evicted_pages_used: 0,
     evicted_code_pages: 0,
 };
 
-/// Set up the pool. `memory::allocate_memory` has allocated `pool_slots`
-/// extents; the guest sees `logical_extents`.
+/// Set up the pool. `memory::allocate_memory` has allocated `pool_frames`
+/// pages; the guest sees `logical_pages`.
 #[no_mangle]
-pub unsafe fn ram_init(logical_extents: u32, pool_slots: u32) {
-    assert!(pool_slots <= logical_extents, "RAM pool larger than guest RAM");
-    assert!(logical_extents as usize <= MAX_EXTENTS);
-    assert!(pool_slots >= PINNED_EXTENTS);
-    assert!(*memory_size == pool_slots << EXTENT_SHIFT);
+pub unsafe fn ram_init(logical_pages: u32, pool_frames: u32) {
+    assert!(pool_frames <= logical_pages, "RAM pool larger than guest RAM");
+    assert!(logical_pages as usize <= MAX_PAGES);
+    assert!(pool_frames >= PINNED_PAGES);
+    assert!(*memory_size == pool_frames << PAGE_SHIFT);
 
-    LOGICAL_EXTENTS = logical_extents;
-    POOL_SLOTS = pool_slots;
-    OVERCOMMITTED = pool_slots < logical_extents;
+    LOGICAL_PAGES = logical_pages;
+    POOL_FRAMES = pool_frames;
+    OVERCOMMITTED = pool_frames < logical_pages;
     assert!(
-        !OVERCOMMITTED || pool_slots >= PINNED_EXTENTS + 2 * (RESERVE + REFILL),
+        !OVERCOMMITTED || pool_frames >= PINNED_PAGES + 2 * (RESERVE + REFILL),
         "RAM pool too small to page"
     );
-    SLOT_EXTENT = vec![0; pool_slots as usize];
-    SLOT_FLAGS = vec![0; pool_slots as usize];
-    SLOT_EPOCH = vec![0; pool_slots as usize];
-    SLOT_PAGES_USED = vec![0; pool_slots as usize];
-    SLOT_IN_TLB = vec![0; pool_slots as usize];
-    FREE_SLOTS = pool_slots - PINNED_EXTENTS;
-    FREE_SCAN = PINNED_EXTENTS;
-    CLOCK_HAND = PINNED_EXTENTS;
+    PAGE_FRAME = vec![NOT_RESIDENT; logical_pages as usize];
+    FRAME_PAGE = vec![0; pool_frames as usize];
+    FRAME_FLAGS = vec![0; pool_frames as usize];
+    FRAME_EPOCH = vec![0; pool_frames as usize];
+    FRAME_IN_TLB = vec![0; pool_frames as usize];
+    FREE_FRAMES = pool_frames - PINNED_PAGES;
+    FREE_SCAN = PINNED_PAGES;
+    CLOCK_HAND = PINNED_PAGES;
+    DIRTY_CURSOR = PINNED_PAGES;
 
-    for extent in 0..PINNED_EXTENTS {
-        SLOT_EXTENT[extent as usize] = extent;
-        SLOT_FLAGS[extent as usize] = SLOT_USED;
-        EXTENT_SLOT[extent as usize] = extent as u16 + 1;
+    for page in 0..PINNED_PAGES {
+        FRAME_PAGE[page as usize] = page;
+        FRAME_FLAGS[page as usize] = FRAME_USED;
+        PAGE_FRAME[page as usize] = page + 1;
     }
 }
 
-/// Forget every extent that is not pinned and take the pinned ones from the
+/// Forget every page that is not pinned and take the pinned ones from the
 /// store. The caller has filled the stored bitmap (`ram_stored_bitmap`) with
-/// the extents of the checkpoint it restores.
+/// the pages of the checkpoint it restores.
 #[no_mangle]
 pub unsafe fn ram_restore() {
-    for slot in PINNED_EXTENTS..POOL_SLOTS {
-        let flags = SLOT_FLAGS[slot as usize];
-        if flags & SLOT_USED != 0 {
-            EXTENT_SLOT[SLOT_EXTENT[slot as usize] as usize] = NOT_RESIDENT;
-            SLOT_FLAGS[slot as usize] = SLOT_STALE;
+    for frame in PINNED_PAGES..POOL_FRAMES {
+        let flags = FRAME_FLAGS[frame as usize];
+        if flags & FRAME_USED != 0 {
+            PAGE_FRAME[FRAME_PAGE[frame as usize] as usize] = NOT_RESIDENT;
+            FRAME_FLAGS[frame as usize] = FRAME_STALE;
         }
     }
-    FREE_SLOTS = POOL_SLOTS - PINNED_EXTENTS;
-    FREE_SCAN = PINNED_EXTENTS;
-    CLOCK_HAND = PINNED_EXTENTS;
+    FREE_FRAMES = POOL_FRAMES - PINNED_PAGES;
+    FREE_SCAN = PINNED_PAGES;
+    CLOCK_HAND = PINNED_PAGES;
 
-    for extent in 0..PINNED_EXTENTS {
-        if is_vga_window(extent) {
+    for page in 0..PINNED_PAGES {
+        if is_vga_window(page) {
             continue;
         }
-        let host = memory::mem8 as u32 + (extent << EXTENT_SHIFT);
-        if !is_stored(extent) || ext::ram_load(extent, host) == 0 {
-            ptr::write_bytes(host as *mut u8, 0, EXTENT_SIZE as usize);
+        let host = memory::mem8 as u32 + (page << PAGE_SHIFT);
+        if !is_stored(page) || ext::ram_load(page, host) == 0 {
+            ptr::write_bytes(host as *mut u8, 0, PAGE_SIZE as usize);
         }
     }
 
@@ -213,102 +215,101 @@ pub unsafe fn ram_restore() {
 }
 
 #[no_mangle]
-pub unsafe fn ram_stored_bitmap() -> u32 { &raw mut EXTENT_STORED as u32 }
+pub unsafe fn ram_stored_bitmap() -> u32 { &raw mut PAGE_STORED as u32 }
 
 #[no_mangle]
 pub unsafe fn ram_stats() -> u32 {
-    STATS.pool_slots = POOL_SLOTS;
-    STATS.free_slots = FREE_SLOTS;
-    STATS.dirty_slots = (PINNED_EXTENTS..POOL_SLOTS)
-        .filter(|&slot| SLOT_FLAGS[slot as usize] & (SLOT_USED | SLOT_DIRTY) == SLOT_USED | SLOT_DIRTY)
+    STATS.pool_frames = POOL_FRAMES;
+    STATS.free_frames = FREE_FRAMES;
+    STATS.dirty_frames = (PINNED_PAGES..POOL_FRAMES)
+        .filter(|&frame| FRAME_FLAGS[frame as usize] & (FRAME_USED | FRAME_DIRTY) == FRAME_USED | FRAME_DIRTY)
         .count() as u32;
     &raw mut STATS as u32
 }
 
-fn is_vga_window(extent: u32) -> bool { extent >= VGA_FIRST_EXTENT && extent < VGA_END_EXTENT }
+fn is_vga_window(page: u32) -> bool { page >= VGA_FIRST_PAGE && page < VGA_END_PAGE }
 
-unsafe fn is_stored(extent: u32) -> bool { EXTENT_STORED[(extent >> 3) as usize] & 1 << (extent & 7) != 0 }
+unsafe fn is_stored(page: u32) -> bool { PAGE_STORED[(page >> 3) as usize] & 1 << (page & 7) != 0 }
 
-unsafe fn set_stored(extent: u32) { EXTENT_STORED[(extent >> 3) as usize] |= 1 << (extent & 7) }
+unsafe fn set_stored(page: u32) { PAGE_STORED[(page >> 3) as usize] |= 1 << (page & 7) }
 
 /// Convert a guest physical address to a host address. `None` means that the
-/// extent is not resident and no slot is free for it.
+/// page is not resident and no frame is free for it.
 #[inline]
 pub unsafe fn host(gpa: u32, for_writing: bool) -> Option<u32> {
-    let extent = gpa >> EXTENT_SHIFT;
-    if extent >= LOGICAL_EXTENTS {
+    let page = gpa >> PAGE_SHIFT;
+    if page >= LOGICAL_PAGES {
         return Some(gpa);
     }
-    let slot = match EXTENT_SLOT[extent as usize] {
-        NOT_RESIDENT => fault(extent)?,
-        slot => slot as u32 - 1,
+    let frame = match PAGE_FRAME[page as usize] {
+        NOT_RESIDENT => fault(page)?,
+        frame => frame - 1,
     };
-    SLOT_FLAGS[slot as usize] |= SLOT_REFERENCED | if for_writing { SLOT_DIRTY } else { 0 };
-    SLOT_EPOCH[slot as usize] = EPOCH;
-    SLOT_PAGES_USED[slot as usize] |= 1 << (gpa >> 12 & (PAGES_PER_EXTENT - 1));
-    Some(slot << EXTENT_SHIFT | gpa & (EXTENT_SIZE - 1))
+    FRAME_FLAGS[frame as usize] |= FRAME_REFERENCED | if for_writing { FRAME_DIRTY } else { 0 };
+    FRAME_EPOCH[frame as usize] = EPOCH;
+    Some(frame << PAGE_SHIFT | gpa & (PAGE_SIZE - 1))
 }
 
-/// Mark the extent behind a host address as in use until the next safe point.
+/// Mark the page behind a host address as in use until the next safe point.
 #[inline]
 pub unsafe fn touch(host_address: u32) {
-    let slot = host_address >> EXTENT_SHIFT;
-    if slot < POOL_SLOTS {
-        SLOT_EPOCH[slot as usize] = EPOCH;
+    let frame = host_address >> PAGE_SHIFT;
+    if frame < POOL_FRAMES {
+        FRAME_EPOCH[frame as usize] = EPOCH;
     }
 }
 
 #[cold]
-unsafe fn fault(extent: u32) -> Option<u32> {
-    let slot = if OVERCOMMITTED { allocate_slot(extent)? } else { extent };
-    FREE_SLOTS -= 1;
-    let host = memory::mem8 as u32 + (slot << EXTENT_SHIFT);
-    if is_stored(extent) && ext::ram_load(extent, host) != 0 {
+unsafe fn fault(page: u32) -> Option<u32> {
+    let frame = if OVERCOMMITTED { allocate_frame(page)? } else { page };
+    FREE_FRAMES -= 1;
+    let host = memory::mem8 as u32 + (frame << PAGE_SHIFT);
+    if is_stored(page) && ext::ram_load(page, host) != 0 {
         cpu::count_work(LOAD_WORK);
         STATS.loads += 1;
     }
     else {
-        if SLOT_FLAGS[slot as usize] & SLOT_STALE != 0 {
-            ptr::write_bytes(host as *mut u8, 0, EXTENT_SIZE as usize);
+        if FRAME_FLAGS[frame as usize] & FRAME_STALE != 0 {
+            ptr::write_bytes(host as *mut u8, 0, PAGE_SIZE as usize);
         }
         STATS.zero_fills += 1;
     }
-    SLOT_EXTENT[slot as usize] = extent;
-    SLOT_FLAGS[slot as usize] = SLOT_USED;
-    EXTENT_SLOT[extent as usize] = slot as u16 + 1;
-    Some(slot)
+    FRAME_PAGE[frame as usize] = page;
+    FRAME_FLAGS[frame as usize] = FRAME_USED;
+    PAGE_FRAME[page as usize] = frame + 1;
+    Some(frame)
 }
 
-/// Find a free slot. An extent goes to the slot at its own offset while that
-/// slot is free, which keeps host address == guest physical address for as much
+/// Find a free frame. A page goes to the frame at its own offset while that
+/// frame is free, which keeps host address == guest physical address for as much
 /// of the guest as possible.
-unsafe fn allocate_slot(extent: u32) -> Option<u32> {
+unsafe fn allocate_frame(page: u32) -> Option<u32> {
     if NO_RESTART == 0 && IN_MAIN_LOOP {
-        if FREE_SLOTS <= RESERVE {
+        if FREE_FRAMES <= RESERVE {
             return None;
         }
     }
-    else if FREE_SLOTS == 0 && evict(COMMITTED_REFILL, false, false) == 0 {
+    else if FREE_FRAMES == 0 && evict(COMMITTED_REFILL, false, false) == 0 {
         panic!("guest RAM pool exhausted inside one instruction");
     }
 
-    if extent < POOL_SLOTS && SLOT_FLAGS[extent as usize] & SLOT_USED == 0 {
-        return Some(extent);
+    if page < POOL_FRAMES && FRAME_FLAGS[page as usize] & FRAME_USED == 0 {
+        return Some(page);
     }
     loop {
-        let slot = FREE_SCAN;
-        FREE_SCAN = if slot + 1 == POOL_SLOTS { PINNED_EXTENTS } else { slot + 1 };
-        if SLOT_FLAGS[slot as usize] & SLOT_USED == 0 {
-            return Some(slot);
+        let frame = FREE_SCAN;
+        FREE_SCAN = if frame + 1 == POOL_FRAMES { PINNED_PAGES } else { frame + 1 };
+        if FRAME_FLAGS[frame as usize] & FRAME_USED == 0 {
+            return Some(frame);
         }
     }
 }
 
-/// Free up to `count` slots. With `flush_tlb` false, only extents that no TLB
+/// Free up to `count` frames. With `flush_tlb` false, only pages that no TLB
 /// entry maps and that were not touched since the last safe point are taken, so
-/// every live host address stays valid. With `within_write_budget`, extents with
+/// every live host address stays valid. With `within_write_budget`, pages with
 /// unsaved content are taken only while the host takes writes. Returns the
-/// number of slots freed.
+/// number of frames freed.
 unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
     if flush_tlb {
         cpu::full_clear_tlb();
@@ -316,13 +317,13 @@ unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
     }
     else {
         #[allow(static_mut_refs)]
-        SLOT_IN_TLB.fill(0);
+        FRAME_IN_TLB.fill(0);
         for i in 0..cpu::valid_tlb_entries_count {
-            let page = cpu::valid_tlb_entries[i as usize];
-            let entry = cpu::tlb_data[page as usize];
+            let virtual_page = cpu::valid_tlb_entries[i as usize];
+            let entry = cpu::tlb_data[virtual_page as usize];
             if entry != 0 && entry & cpu::TLB_IN_MAPPED_RANGE == 0 {
-                let host = (entry as u32 & !0xFFF ^ (page as u32) << 12) - memory::mem8 as u32;
-                SLOT_IN_TLB[(host >> EXTENT_SHIFT) as usize] = 1;
+                let host = (entry as u32 & !0xFFF ^ (virtual_page as u32) << 12) - memory::mem8 as u32;
+                FRAME_IN_TLB[(host >> PAGE_SHIFT) as usize] = 1;
             }
         }
     }
@@ -330,48 +331,45 @@ unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
     let mut freed = 0;
     // Two turns of the clock: the first clears reference bits, the second takes
     // what was not referenced again.
-    for _ in 0..2 * (POOL_SLOTS - PINNED_EXTENTS) {
+    for _ in 0..2 * (POOL_FRAMES - PINNED_PAGES) {
         if freed == count {
             break;
         }
-        let slot = CLOCK_HAND;
-        CLOCK_HAND = if slot + 1 == POOL_SLOTS { PINNED_EXTENTS } else { slot + 1 };
+        let frame = CLOCK_HAND;
+        CLOCK_HAND = if frame + 1 == POOL_FRAMES { PINNED_PAGES } else { frame + 1 };
 
-        let flags = SLOT_FLAGS[slot as usize];
-        if flags & SLOT_USED == 0 {
+        let flags = FRAME_FLAGS[frame as usize];
+        if flags & FRAME_USED == 0 {
             continue;
         }
-        if !flush_tlb && (SLOT_IN_TLB[slot as usize] != 0 || SLOT_EPOCH[slot as usize] == EPOCH) {
+        if !flush_tlb && (FRAME_IN_TLB[frame as usize] != 0 || FRAME_EPOCH[frame as usize] == EPOCH) {
             continue;
         }
-        if flags & SLOT_REFERENCED != 0 {
-            SLOT_FLAGS[slot as usize] = flags & !SLOT_REFERENCED;
+        if flags & FRAME_REFERENCED != 0 {
+            FRAME_FLAGS[frame as usize] = flags & !FRAME_REFERENCED;
             continue;
         }
 
-        let extent = SLOT_EXTENT[slot as usize];
-        if flags & SLOT_DIRTY != 0 {
+        let page = FRAME_PAGE[frame as usize];
+        if flags & FRAME_DIRTY != 0 {
             if within_write_budget && WRITES_SINCE_SYNC >= WRITES_PER_SYNC {
                 continue;
             }
-            ext::ram_store(extent, memory::mem8 as u32 + (slot << EXTENT_SHIFT));
+            ext::ram_store(page, memory::mem8 as u32 + (frame << PAGE_SHIFT));
             cpu::count_work(STORE_WORK);
-            set_stored(extent);
+            set_stored(page);
             WRITES_SINCE_SYNC += 1;
             STATS.evictions_written += 1;
         }
-        for page in 0..PAGES_PER_EXTENT {
-            let page = Page::page_of((slot << EXTENT_SHIFT) + (page << 12));
-            if jit::jit_page_has_code(page) {
-                jit::jit_dirty_page(page);
-                STATS.evicted_code_pages += 1;
-            }
+        // The compiled code of the page goes with it: it is generated again when the page is back
+        let code_page = Page::page_of(frame << PAGE_SHIFT);
+        if jit::jit_page_has_code(code_page) {
+            jit::jit_dirty_page(code_page);
+            STATS.evicted_code_pages += 1;
         }
-        STATS.evicted_pages_used += SLOT_PAGES_USED[slot as usize].count_ones();
-        SLOT_PAGES_USED[slot as usize] = 0;
-        EXTENT_SLOT[extent as usize] = NOT_RESIDENT;
-        SLOT_FLAGS[slot as usize] = SLOT_STALE;
-        FREE_SLOTS += 1;
+        PAGE_FRAME[page as usize] = NOT_RESIDENT;
+        FRAME_FLAGS[frame as usize] = FRAME_STALE;
+        FREE_FRAMES += 1;
         STATS.evictions += 1;
         freed += 1;
     }
@@ -380,7 +378,7 @@ unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
 
 #[cold]
 unsafe fn refill() {
-    let wanted = (RESERVE + REFILL).saturating_sub(FREE_SLOTS);
+    let wanted = (RESERVE + REFILL).saturating_sub(FREE_FRAMES);
     let freed = evict(wanted, false, true);
     if freed < wanted {
         evict(wanted - freed, true, true);
@@ -388,10 +386,10 @@ unsafe fn refill() {
     REFILL_REQUESTED = false;
 }
 
-/// The guest cannot continue until the host has made the extents durable that
+/// The guest cannot continue until the host has made the pages durable that
 /// eviction gave it. The main loop returns to the host for that.
 pub unsafe fn host_sync_needed() -> bool {
-    OVERCOMMITTED && FREE_SLOTS <= RESERVE && WRITES_SINCE_SYNC >= WRITES_PER_SYNC
+    OVERCOMMITTED && FREE_FRAMES <= RESERVE && WRITES_SINCE_SYNC >= WRITES_PER_SYNC
 }
 
 /// The host has made durable what it was given to store.
@@ -403,14 +401,14 @@ pub unsafe fn ram_writes_synced() { WRITES_SINCE_SYNC = 0 }
 #[inline]
 pub unsafe fn safe_point() {
     EPOCH = EPOCH.wrapping_add(1);
-    if OVERCOMMITTED && (REFILL_REQUESTED || FREE_SLOTS <= RESERVE) {
+    if OVERCOMMITTED && (REFILL_REQUESTED || FREE_FRAMES <= RESERVE) {
         refill();
     }
 }
 
 pub unsafe fn set_in_main_loop(in_main_loop: bool) { IN_MAIN_LOOP = in_main_loop }
 
-/// Abandon the current instruction because `host()` had no slot. The caller
+/// Abandon the current instruction because `host()` had no frame. The caller
 /// returns `Err(())`; the instruction runs again after the next safe point.
 #[cold]
 pub unsafe fn restart_instruction(jit: bool) {
@@ -422,7 +420,7 @@ pub unsafe fn restart_instruction(jit: bool) {
     else {
         *crate::cpu::global_pointers::instruction_pointer = *crate::cpu::global_pointers::previous_ip;
         // The interpreter leaves its loop: it would run the instruction again and again, up to
-        // its limit of iterations, before it got to the safe point that frees a slot
+        // its limit of iterations, before it got to the safe point that frees a frame
         cpu::jit_block_boundary = true;
     }
 }
@@ -448,51 +446,60 @@ pub unsafe fn ram_host(gpa: u32, for_writing: bool) -> u32 {
     if !IN_MAIN_LOOP {
         safe_point();
     }
-    let extent = gpa >> EXTENT_SHIFT;
-    if extent >= LOGICAL_EXTENTS {
+    let page = gpa >> PAGE_SHIFT;
+    if page >= LOGICAL_PAGES {
         return gpa;
     }
-    // The address is only good until the next call, so the extent must not count as in use
+    // The address is only good until the next call, so the page must not count as in use
     // until the next safe point: a device that fills more memory than the pool holds, piece
-    // by piece, would find nothing left to evict. An extent that the cpu uses stays in use
-    let in_use = match EXTENT_SLOT[extent as usize] {
+    // by piece, would find nothing left to evict. A page that the cpu uses stays in use
+    let in_use = match PAGE_FRAME[page as usize] {
         NOT_RESIDENT => false,
-        slot => SLOT_EPOCH[slot as usize - 1] == EPOCH,
+        frame => FRAME_EPOCH[frame as usize - 1] == EPOCH,
     };
     let host = host_committed(gpa, for_writing);
     if !in_use {
-        SLOT_EPOCH[(host >> EXTENT_SHIFT) as usize] = EPOCH.wrapping_sub(1);
+        FRAME_EPOCH[(host >> PAGE_SHIFT) as usize] = EPOCH.wrapping_sub(1);
     }
     host
 }
 
-const DIRTY_BATCH: usize = 64;
-/// Pairs of (extent, host address) filled by `ram_take_dirty`.
+const DIRTY_BATCH: usize = 1024;
+/// Pairs of (page, host address) filled by `ram_take_dirty`.
 static mut DIRTY_LIST: [u32; 2 * DIRTY_BATCH] = [0; 2 * DIRTY_BATCH];
 
 #[no_mangle]
 pub unsafe fn ram_dirty_list() -> u32 { &raw mut DIRTY_LIST as u32 }
 
-/// Checkpoint: list up to `max` extents with unsaved content in
+/// Checkpoint: list up to `max` pages with unsaved content in
 /// `ram_dirty_list` (at most one batch) and mark them saved. Returns how many;
 /// the caller stores each and calls again until it gets zero. The TLB is
-/// flushed, so the next write to a listed extent marks it again. The first
+/// flushed, so the next write to a listed page marks it again. The first
 /// megabyte is not listed; the caller saves it with every checkpoint.
+///
+/// The pages come in their order in guest memory, from where the last call
+/// stopped: a host that stores pages near each other together gets them together.
 #[no_mangle]
 pub unsafe fn ram_take_dirty(max: u32) -> u32 {
     let max = usize::min(max as usize, DIRTY_BATCH);
     let mut count = 0;
-    for slot in PINNED_EXTENTS..POOL_SLOTS {
+    for _ in PINNED_PAGES..LOGICAL_PAGES {
         if count == max {
             break;
         }
-        let flags = SLOT_FLAGS[slot as usize];
-        if flags & (SLOT_USED | SLOT_DIRTY) == SLOT_USED | SLOT_DIRTY {
-            let extent = SLOT_EXTENT[slot as usize];
-            SLOT_FLAGS[slot as usize] = flags & !SLOT_DIRTY;
-            set_stored(extent);
-            DIRTY_LIST[2 * count] = extent;
-            DIRTY_LIST[2 * count + 1] = slot << EXTENT_SHIFT;
+        let page = DIRTY_CURSOR;
+        DIRTY_CURSOR = if page + 1 == LOGICAL_PAGES { PINNED_PAGES } else { page + 1 };
+
+        let frame = match PAGE_FRAME[page as usize] {
+            NOT_RESIDENT => continue,
+            frame => frame - 1,
+        };
+        let flags = FRAME_FLAGS[frame as usize];
+        if flags & FRAME_DIRTY != 0 {
+            FRAME_FLAGS[frame as usize] = flags & !FRAME_DIRTY;
+            set_stored(page);
+            DIRTY_LIST[2 * count] = page;
+            DIRTY_LIST[2 * count + 1] = frame << PAGE_SHIFT;
             count += 1;
         }
     }
@@ -503,14 +510,14 @@ pub unsafe fn ram_take_dirty(max: u32) -> u32 {
 }
 
 // Guest memory access for devices. Every address is a guest physical address;
-// a value may cross into the next extent.
+// a value may cross into the next page.
 
 #[no_mangle]
 pub unsafe fn guest_read8(gpa: u32) -> i32 { memory::read8(ram_host(gpa, false)) }
 
 #[no_mangle]
 pub unsafe fn guest_read16(gpa: u32) -> i32 {
-    if gpa & (EXTENT_SIZE - 1) == EXTENT_SIZE - 1 {
+    if gpa & (PAGE_SIZE - 1) == PAGE_SIZE - 1 {
         guest_read8(gpa) | guest_read8(gpa.wrapping_add(1)) << 8
     }
     else {
@@ -520,7 +527,7 @@ pub unsafe fn guest_read16(gpa: u32) -> i32 {
 
 #[no_mangle]
 pub unsafe fn guest_read32s(gpa: u32) -> i32 {
-    if gpa & (EXTENT_SIZE - 1) > EXTENT_SIZE - 4 {
+    if gpa & (PAGE_SIZE - 1) > PAGE_SIZE - 4 {
         guest_read16(gpa) | guest_read16(gpa.wrapping_add(2)) << 16
     }
     else {
@@ -533,7 +540,7 @@ pub unsafe fn guest_write8(gpa: u32, value: i32) { memory::write8(ram_host(gpa, 
 
 #[no_mangle]
 pub unsafe fn guest_write16(gpa: u32, value: i32) {
-    if gpa & (EXTENT_SIZE - 1) == EXTENT_SIZE - 1 {
+    if gpa & (PAGE_SIZE - 1) == PAGE_SIZE - 1 {
         guest_write8(gpa, value);
         guest_write8(gpa.wrapping_add(1), value >> 8);
     }
@@ -544,7 +551,7 @@ pub unsafe fn guest_write16(gpa: u32, value: i32) {
 
 #[no_mangle]
 pub unsafe fn guest_write32(gpa: u32, value: i32) {
-    if gpa & (EXTENT_SIZE - 1) > EXTENT_SIZE - 4 {
+    if gpa & (PAGE_SIZE - 1) > PAGE_SIZE - 4 {
         guest_write16(gpa, value);
         guest_write16(gpa.wrapping_add(2), value >> 16);
     }

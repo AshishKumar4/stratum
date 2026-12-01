@@ -9,17 +9,20 @@ It follows upstream `master` by merging it.
 ## What it adds
 
 **Paged guest RAM** (`src/rust/cpu/ram.rs`). The guest sees up to 3.5 GB. The host keeps a pool
-of 64 KiB extents in wasm memory and loads and stores the rest through a store that it supplies
-(`options.ram_store`, `options.memory_pool_size`). There is one conversion from guest physical to
-host addresses. Extents are evicted only where no host address is live; an instruction that
-finds no free slot is abandoned and runs again. Devices reach guest memory by guest physical
-address (`cpu.read_blob`, `cpu.write_blob`, `cpu.read8` and so on).
+of 4 KiB frames in wasm memory and loads and stores the other pages through a store that it
+supplies (`options.ram_store`, `options.memory_pool_size`). There is one conversion from guest
+physical to host addresses. Pages are evicted only where no host address is live; an
+instruction that finds no free frame is abandoned and runs again. Devices reach guest memory by
+guest physical address (`cpu.read_blob`, `cpu.write_blob`, `cpu.read8` and so on).
+`tests/api/paged-ram.js` fills and checks more memory than the pool holds, takes a checkpoint
+and continues from it in a second emulator.
 
 **JIT modules that a host can keep** (`src/rust/jit.rs`, `options.jit_modules`). A module covers
 one page and takes its wasm table index as an argument, so its bytes depend only on the code. A
 host that cannot compile WebAssembly at run time compiles the modules of an earlier run when it
 loads, and the JIT finds them again by content. The host also returns the entry points that an
-earlier run found in a page, so that the same module is generated.
+earlier run found in a page, so that the same module is generated. A page whose module the host
+has is compiled when it first runs, not when it is hot again.
 
 **Several cpus** (`src/rust/cpu/smp.rs`, `options.cpu_count`). Up to 8, executed one at a time.
 Each has its own local APIC; interrupts are routed by destination; INIT and startup IPIs work.

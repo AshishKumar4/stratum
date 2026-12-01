@@ -102,6 +102,11 @@ fn unit_key(page: Page, state_flags: CachedStateFlags, cs_offset: u32) -> u64 {
     hash
 }
 
+fn host_knows_unit(key: u64) -> bool {
+    let mut entry_point = [0u16; 1];
+    unsafe { unsafe_jit::jit_known_entry_points(key as u32, (key >> 32) as u32, entry_point.as_mut_ptr(), 1) != 0 }
+}
+
 pub fn jit_clear_func(wasm_table_index: WasmTableIndex) {
     unsafe { unsafe_jit::jit_clear_func(wasm_table_index) }
 }
@@ -2184,6 +2189,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
         unsafe { UNAVAILABLE_WORK += heat as f64 };
     }
     let threshold = JIT_THRESHOLD << unavailable.map_or(0, |n| n.min(6));
+    let is_new = !ctx.entry_points.contains_key(&page);
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
@@ -2195,6 +2201,12 @@ pub fn jit_increase_hotness_and_maybe_compile(
     }
 
     *hotness += heat;
+    // Code that a host compiled in an earlier run was hot then: it is not interpreted until
+    // it is hot again. This matters where the host loads its modules anew or pages memory,
+    // which takes the compiled code of a page with it
+    if is_new && *hotness < threshold && host_knows_unit(unit_key(page, state_flags, cs_offset)) {
+        *hotness = threshold;
+    }
     if *hotness >= threshold {
         if is_compiling {
             return;

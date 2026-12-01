@@ -101,10 +101,10 @@ export function V86(options)
         },
 
         // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
-        "ram_load": (extent, ptr) =>
-            +options.ram_store.load(extent, new Uint8Array(wasm_memory.buffer, ptr, 0x10000)),
-        "ram_store": (extent, ptr) =>
-            options.ram_store.store(extent, new Uint8Array(wasm_memory.buffer, ptr, 0x10000)),
+        "ram_load": (page, ptr) =>
+            +options.ram_store.load(page, new Uint8Array(wasm_memory.buffer, ptr, 0x1000)),
+        "ram_store": (page, ptr) =>
+            options.ram_store.store(page, new Uint8Array(wasm_memory.buffer, ptr, 0x1000)),
 
         "log_from_wasm": function(offset, len) {
             const str = read_sized_string_from_mem(wasm_memory, offset, len);

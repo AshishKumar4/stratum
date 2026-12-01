@@ -345,7 +345,7 @@ pub enum JitExitReason {
     CpuException { code: i32, error_code: Option<i32> },
     SelfModifyingCodeBail,
     ApicWriteBail,
-    /// The RAM pool had no slot for an extent; the instruction runs again after the main loop
+    /// The RAM pool had no frame for a page; the instruction runs again after the main loop
     /// has refilled it (see ram.rs)
     RamRefillBail,
 }

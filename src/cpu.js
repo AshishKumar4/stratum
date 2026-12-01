@@ -59,9 +59,9 @@ import { BusConnector } from "./bus.js";
 // https://www-ssl.intel.com/content/www/us/en/processors/architectures-software-developer-manuals.html
 // http://ref.x86asm.net/geek32.html
 
-// Guest RAM is paged in extents of this size (see src/rust/cpu/ram.rs)
-const RAM_EXTENT_SIZE = 0x10000;
-const RAM_PINNED_EXTENTS = 0x100000 / RAM_EXTENT_SIZE;
+// Guest RAM is paged in pages of this size (see src/rust/cpu/ram.rs)
+const RAM_PAGE_SIZE = 0x1000;
+const RAM_PINNED_PAGES = 0x100000 / RAM_PAGE_SIZE;
 // Guest RAM ends below the PCI memory window, which starts with the VGA framebuffer at 0xE0000000
 const RAM_SIZE_MAX = 0xE0000000;
 
@@ -311,8 +311,8 @@ CPU.prototype.mmap_write128 = function(addr, value0, value1, value2, value3)
 };
 
 /**
- * Call f(host, done, count) for each piece of the guest physical range that lies in one RAM
- * extent. host is an index into mem8, valid until f returns. Pieces that are not RAM (device
+ * Call f(host, done, count) for each piece of the guest physical range that lies in one page
+ * of RAM. host is an index into mem8, valid until f returns. Pieces that are not RAM (device
  * memory, unmapped space) are skipped.
  *
  * @param {number} addr
@@ -325,7 +325,7 @@ CPU.prototype.for_each_ram_piece = function(addr, length, for_writing, f)
     for(let done = 0; done < length;)
     {
         const piece_addr = (addr + done) >>> 0;
-        const count = Math.min(length - done, RAM_EXTENT_SIZE - (piece_addr & RAM_EXTENT_SIZE - 1));
+        const count = Math.min(length - done, RAM_PAGE_SIZE - (piece_addr & RAM_PAGE_SIZE - 1));
         const host = this.ram_host(piece_addr, for_writing) >>> 0;
 
         if(!this.in_mapped_range(host))
@@ -382,20 +382,20 @@ CPU.prototype.zero_memory = function(addr, length)
 };
 
 /**
- * Save the guest RAM that changed since the last call: store(extent, bytes) for each extent,
- * where bytes is valid until store returns. At most max_extents are saved per call; the
+ * Save the guest RAM that changed since the last call: store(page, bytes) for each page,
+ * where bytes is valid until store returns. At most max_pages are saved per call; the
  * return value is false when more remain. The first megabyte is not included (see
  * ram_save_low).
  *
  * @param {function(number, Uint8Array)} store
- * @param {number} max_extents
+ * @param {number} max_pages
  * @return {boolean}
  */
-CPU.prototype.ram_save_changed = function(store, max_extents)
+CPU.prototype.ram_save_changed = function(store, max_pages)
 {
-    for(let saved = 0; saved < max_extents;)
+    for(let saved = 0; saved < max_pages;)
     {
-        const count = this.ram_take_dirty(max_extents - saved);
+        const count = this.ram_take_dirty(max_pages - saved);
         if(count === 0)
         {
             return true;
@@ -404,7 +404,7 @@ CPU.prototype.ram_save_changed = function(store, max_extents)
         const list = new Uint32Array(this.wasm_memory.buffer, this.ram_dirty_list(), 2 * count);
         for(let i = 0; i < count; i++)
         {
-            store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_EXTENT_SIZE));
+            store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_PAGE_SIZE));
         }
         saved += count;
     }
@@ -418,29 +418,29 @@ CPU.prototype.ram_save_changed = function(store, max_extents)
  */
 CPU.prototype.ram_save_low = function(store)
 {
-    for(let extent = 0; extent < RAM_PINNED_EXTENTS; extent++)
+    for(let page = 0; page < RAM_PINNED_PAGES; page++)
     {
-        const host = extent * RAM_EXTENT_SIZE;
+        const host = page * RAM_PAGE_SIZE;
         if(!this.in_mapped_range(host))
         {
-            store(extent, this.mem8.subarray(host, host + RAM_EXTENT_SIZE));
+            store(page, this.mem8.subarray(host, host + RAM_PAGE_SIZE));
         }
     }
 };
 
 /**
- * Take guest RAM from the store: the listed extents are loaded when the guest first touches
- * them (the first megabyte now), every other extent reads as zero.
+ * Take guest RAM from the store: the listed pages are loaded when the guest first touches
+ * them (the first megabyte now), every other page reads as zero.
  *
- * @param {Iterable<number>} stored_extents
+ * @param {Iterable<number>} stored_pages
  */
-CPU.prototype.ram_restore_from_store = function(stored_extents)
+CPU.prototype.ram_restore_from_store = function(stored_pages)
 {
-    const bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 0x10000 >> 3);
+    const bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 0x100000 >> 3);
     bitmap.fill(0);
-    for(const extent of stored_extents)
+    for(const page of stored_pages)
     {
-        bitmap[extent >> 3] |= 1 << (extent & 7);
+        bitmap[page >> 3] |= 1 << (page & 7);
     }
     this.ram_restore();
     this.jit_clear_all_funcs();
@@ -455,7 +455,7 @@ CPU.prototype.ram_restore_from_store = function(stored_extents)
 CPU.prototype.video_memory_unsaved = function()
 {
     return new Uint16Array(this.wasm_memory.buffer, this.svga_unsaved_bitmap(),
-        this.devices.vga.vga_memory_size / RAM_EXTENT_SIZE);
+        this.devices.vga.vga_memory_size / RAM_PAGE_SIZE);
 };
 
 CPU.prototype.video_memory_mark_unsaved = function()
@@ -487,7 +487,7 @@ CPU.prototype.video_memory_save_changed = function(store, max_chunks)
                 return false;
             }
             unsaved[chunk] = 0;
-            store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE));
+            store(chunk, memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE));
             saved++;
         }
     }
@@ -507,7 +507,7 @@ CPU.prototype.video_memory_restore = function(load)
 
     for(let chunk = 0; chunk < unsaved.length; chunk++)
     {
-        const into = memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE);
+        const into = memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE);
         if(!load(chunk, into))
         {
             into.fill(0);
@@ -518,26 +518,24 @@ CPU.prototype.video_memory_restore = function(load)
 };
 
 /**
- * @return {{ pool_extents: number, free_extents: number, dirty_extents: number, loads: number,
+ * @return {{ pool_pages: number, free_pages: number, dirty_pages: number, loads: number,
  *            zero_fills: number, evictions: number, evictions_written: number,
- *            restarts: number, tlb_flushes: number,
- *            evicted_pages_used: number, evicted_code_pages: number }}
+ *            restarts: number, tlb_flushes: number, evicted_code_pages: number }}
  */
 CPU.prototype.ram_get_stats = function()
 {
-    const stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 11);
+    const stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 10);
     return {
-        pool_extents: stats[0],
-        free_extents: stats[1],
-        dirty_extents: stats[2],
+        pool_pages: stats[0],
+        free_pages: stats[1],
+        dirty_pages: stats[2],
         loads: stats[3],
         zero_fills: stats[4],
         evictions: stats[5],
         evictions_written: stats[6],
         restarts: stats[7],
         tlb_flushes: stats[8],
-        evicted_pages_used: stats[9],
-        evicted_code_pages: stats[10],
+        evicted_code_pages: stats[9],
     };
 };
 
@@ -1300,7 +1298,7 @@ CPU.prototype.create_memory = function(size, minimum_size, pool_size)
     this.memory_size[0] = pool_size;
 
     const memory_offset = this.allocate_memory(pool_size);
-    this.ram_init(size / RAM_EXTENT_SIZE, pool_size / RAM_EXTENT_SIZE);
+    this.ram_init(size / RAM_PAGE_SIZE, pool_size / RAM_PAGE_SIZE);
 
     this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size);
     this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);

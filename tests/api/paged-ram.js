@@ -20,37 +20,38 @@ const MB = 1024 * 1024;
 const POOL_MB = +process.env.POOL_MB || 16;
 const FILL_MB = +process.env.FILL_MB || 96;
 
-const stored = new Map();
+let stored = new Map();
 const counts = { loads: 0, stores: 0 };
 
-const emulator = new V86({
+const options = () => ({
     wasm_fn: async env => (await WebAssembly.instantiate(file("build/v86.wasm"), env)).instance.exports,
     bios: buffer("bios/seabios.bin"),
     vga_bios: buffer("bios/vgabios.bin"),
     bzimage: buffer("images/buildroot-bzimage68.bin"),
     network_relay_url: "<UNUSED>",
-    autostart: true,
     memory_size: 256 * MB,
     memory_pool_size: POOL_MB * MB,
     ram_store: {
-        load(extent, into)
+        load(page, into)
         {
-            const bytes = stored.get(extent);
+            const bytes = stored.get(page);
             if(!bytes) return false;
             counts.loads++;
             into.set(bytes);
             return true;
         },
-        store(extent, bytes)
+        store(page, bytes)
         {
             counts.stores++;
-            stored.set(extent, bytes.slice());
+            stored.set(page, bytes.slice());
         },
     },
     filesystem: {},
     log_level: 0,
     disable_jit: +process.env.DISABLE_JIT,
 });
+
+let emulator = new V86({ ...options(), autostart: true });
 
 // This store is durable at once
 const synced = setInterval(() => emulator.v86?.cpu.ram_writes_synced(), 1);
@@ -73,46 +74,92 @@ print("paged ok " .. pages)
 });
 
 const started = Date.now();
-let ran_command = false;
+const lines = [];
 let line = "";
-let ok = false;
+let waiting = null;
 
-emulator.add_listener("serial0-output-byte", function(byte)
+function listen(emulator)
 {
-    const chr = String.fromCharCode(byte);
-    let new_line = "";
-
-    if(chr === "\n")
+    emulator.add_listener("serial0-output-byte", function(byte)
     {
-        new_line = line;
-        if(ran_command) console.error("Serial: %s", line);
-        line = "";
-    }
-    else if(chr >= " " && chr <= "~")
-    {
-        line += chr;
-    }
-
-    if(!ran_command && line.endsWith("~% "))
-    {
-        ran_command = true;
-        console.error("Booted in %d ms", Date.now() - started);
-        emulator.serial0_send("lua /mnt/test.lua\n");
-        emulator.serial0_send("echo test fini''shed\n");
-    }
-
-    if(new_line.startsWith("paged ok")) ok = true;
-
-    if(new_line.startsWith("test finished"))
-    {
-        const stats = emulator.v86.cpu.ram_get_stats();
-        console.error("%d ms, %d loads, %d stores, %d extents stored, stats %o", Date.now() - started, counts.loads, counts.stores, stored.size, stats);
-        clearInterval(synced);
-        emulator.destroy();
-        if(!ok || counts.loads === 0)
+        const chr = String.fromCharCode(byte);
+        if(chr === "\n")
         {
-            console.error("Failed: %s", ok ? "nothing was paged" : "the guest read something else than it wrote");
-            process.exit(1);
+            if(line.trim()) console.error("Serial: %s", line);
+            lines.push(line);
+            line = "";
         }
-    }
-});
+        else if(chr >= " " && chr <= "~")
+        {
+            line += chr;
+        }
+        if(waiting && waiting.test())
+        {
+            const { resolve } = waiting;
+            waiting = null;
+            resolve();
+        }
+    });
+}
+
+/** Resolves when a line of the serial port starts with `start`, with that line. */
+function line_with(start)
+{
+    const from = lines.length;
+    const find = () => lines.slice(from).find(l => l.startsWith(start));
+    return new Promise(resolve => { waiting = { test: find, resolve: () => resolve(find()) }; });
+}
+
+function prompt()
+{
+    return new Promise(resolve => { waiting = { test: () => line.endsWith("~% "), resolve }; });
+}
+
+function fail(why)
+{
+    console.error("Failed: %s", why);
+    process.exit(1);
+}
+
+listen(emulator);
+await prompt();
+console.error("Booted in %d ms", Date.now() - started);
+
+// More than the pool holds, written and read back while it is paged
+emulator.serial0_send("lua /mnt/test.lua; echo lua fini''shed\n");
+const paged = line_with("paged ok");
+await line_with("lua finished");
+if(!lines.some(l => l.startsWith("paged ok"))) fail("the guest read something else than it wrote");
+void paged;
+if(counts.loads === 0 && POOL_MB < 256) fail("nothing was paged");
+console.error("%d ms, %d loads, %d stores, stats %o", Date.now() - started, counts.loads, counts.stores, emulator.v86.cpu.ram_get_stats());
+
+// A checkpoint as a host takes it: the memory that changed, then the state of the devices
+emulator.serial0_send("dd if=/dev/urandom of=/tmp/blob bs=1M count=48 2>/dev/null; echo sum $(md5sum /tmp/blob)\n");
+const sum = await line_with("sum ");
+await emulator.stop();
+const cpu = emulator.v86.cpu;
+let saved = 0;
+const save = (page, bytes) => { saved++; stored.set(page, bytes.slice()); };
+while(!cpu.ram_save_changed(save, 256));
+cpu.ram_save_low(save);
+const state = await emulator.save_state();
+const checkpoint = new Map(stored);
+console.error("Checkpoint: %d pages saved, %d pages in the store, state of %d bytes", saved, checkpoint.size, state.byteLength);
+await emulator.destroy();
+
+// Another emulator continues from it
+stored = new Map(checkpoint);
+emulator = new V86({ ...options(), autostart: false });
+await new Promise(resolve => emulator.add_listener("emulator-loaded", resolve));
+await emulator.restore_state(state);
+emulator.v86.cpu.ram_restore_from_store(checkpoint.keys());
+listen(emulator);
+emulator.run();
+emulator.serial0_send("echo again $(md5sum /tmp/blob)\n");
+const again = await line_with("again ");
+
+console.error("%d ms in all", Date.now() - started);
+clearInterval(synced);
+await emulator.destroy();
+if(sum.slice(4) !== again.slice(6)) fail("the memory of the checkpoint is not what the guest had: " + sum + " / " + again);

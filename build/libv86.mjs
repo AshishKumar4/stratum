@@ -8835,7 +8835,7 @@ function make_linux_boot_rom(real_mode_segment, heap_end) {
 }
 
 // src/cpu.js
-var RAM_EXTENT_SIZE = 65536, RAM_PINNED_EXTENTS = 1048576 / RAM_EXTENT_SIZE, RAM_SIZE_MAX = 3758096384, FINALIZE_PENDING = 0, FINALIZE_DONE = 1, FINALIZE_UNAVAILABLE = 2;
+var RAM_PAGE_SIZE = 4096, RAM_PINNED_PAGES = 1048576 / RAM_PAGE_SIZE, RAM_SIZE_MAX = 3758096384, FINALIZE_PENDING = 0, FINALIZE_DONE = 1, FINALIZE_UNAVAILABLE = 2;
 function CPU23(bus, wm, stop_idling) {
   this.stop_idling = stop_idling, this.wm = wm, this.wasm_patch(), this.create_jit_imports();
   let memory = this.wm.exports.memory;
@@ -8877,7 +8877,7 @@ CPU23.prototype.mmap_write128 = function(addr, value0, value1, value2, value3) {
 };
 CPU23.prototype.for_each_ram_piece = function(addr, length, for_writing, f) {
   for (let done = 0; done < length; ) {
-    let piece_addr = addr + done >>> 0, count = Math.min(length - done, RAM_EXTENT_SIZE - (piece_addr & RAM_EXTENT_SIZE - 1)), host = this.ram_host(piece_addr, for_writing) >>> 0;
+    let piece_addr = addr + done >>> 0, count = Math.min(length - done, RAM_PAGE_SIZE - (piece_addr & RAM_PAGE_SIZE - 1)), host = this.ram_host(piece_addr, for_writing) >>> 0;
     this.in_mapped_range(host) || f(host, done, count), done += count;
   }
 };
@@ -8897,36 +8897,36 @@ CPU23.prototype.zero_memory = function(addr, length) {
     this.jit_dirty_cache(host, host + count), this.mem8.fill(0, host, host + count);
   });
 };
-CPU23.prototype.ram_save_changed = function(store, max_extents) {
-  for (let saved = 0; saved < max_extents; ) {
-    let count = this.ram_take_dirty(max_extents - saved);
+CPU23.prototype.ram_save_changed = function(store, max_pages) {
+  for (let saved = 0; saved < max_pages; ) {
+    let count = this.ram_take_dirty(max_pages - saved);
     if (count === 0)
       return !0;
     let list = new Uint32Array(this.wasm_memory.buffer, this.ram_dirty_list(), 2 * count);
     for (let i = 0; i < count; i++)
-      store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_EXTENT_SIZE));
+      store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_PAGE_SIZE));
     saved += count;
   }
   return !1;
 };
 CPU23.prototype.ram_save_low = function(store) {
-  for (let extent = 0; extent < RAM_PINNED_EXTENTS; extent++) {
-    let host = extent * RAM_EXTENT_SIZE;
-    this.in_mapped_range(host) || store(extent, this.mem8.subarray(host, host + RAM_EXTENT_SIZE));
+  for (let page = 0; page < RAM_PINNED_PAGES; page++) {
+    let host = page * RAM_PAGE_SIZE;
+    this.in_mapped_range(host) || store(page, this.mem8.subarray(host, host + RAM_PAGE_SIZE));
   }
 };
-CPU23.prototype.ram_restore_from_store = function(stored_extents) {
-  let bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 8192);
+CPU23.prototype.ram_restore_from_store = function(stored_pages) {
+  let bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 131072);
   bitmap.fill(0);
-  for (let extent of stored_extents)
-    bitmap[extent >> 3] |= 1 << (extent & 7);
+  for (let page of stored_pages)
+    bitmap[page >> 3] |= 1 << (page & 7);
   this.ram_restore(), this.jit_clear_all_funcs();
 };
 CPU23.prototype.video_memory_unsaved = function() {
   return new Uint16Array(
     this.wasm_memory.buffer,
     this.svga_unsaved_bitmap(),
-    this.devices.vga.vga_memory_size / RAM_EXTENT_SIZE
+    this.devices.vga.vga_memory_size / RAM_PAGE_SIZE
   );
 };
 CPU23.prototype.video_memory_mark_unsaved = function() {
@@ -8938,32 +8938,31 @@ CPU23.prototype.video_memory_save_changed = function(store, max_chunks) {
     if (unsaved[chunk]) {
       if (saved === max_chunks)
         return !1;
-      unsaved[chunk] = 0, store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE)), saved++;
+      unsaved[chunk] = 0, store(chunk, memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE)), saved++;
     }
   return !0;
 };
 CPU23.prototype.video_memory_restore = function(load) {
   let unsaved = this.video_memory_unsaved(), memory = this.devices.vga.svga_memory;
   for (let chunk = 0; chunk < unsaved.length; chunk++) {
-    let into = memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE);
+    let into = memory.subarray(chunk * RAM_PAGE_SIZE, (chunk + 1) * RAM_PAGE_SIZE);
     load(chunk, into) || into.fill(0), unsaved[chunk] = 0;
   }
   this.svga_mark_dirty();
 };
 CPU23.prototype.ram_get_stats = function() {
-  let stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 11);
+  let stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 10);
   return {
-    pool_extents: stats[0],
-    free_extents: stats[1],
-    dirty_extents: stats[2],
+    pool_pages: stats[0],
+    free_pages: stats[1],
+    dirty_pages: stats[2],
     loads: stats[3],
     zero_fills: stats[4],
     evictions: stats[5],
     evictions_written: stats[6],
     restarts: stats[7],
     tlb_flushes: stats[8],
-    evicted_pages_used: stats[9],
-    evicted_code_pages: stats[10]
+    evicted_code_pages: stats[9]
   };
 };
 CPU23.prototype.clear_opstats = function() {
@@ -9109,7 +9108,7 @@ CPU23.prototype.create_memory = function(size, minimum_size, pool_size) {
     throw new Error("Memory of 2 GB or more needs a smaller memory pool");
   console.assert(this.memory_size[0] === 0, "Expected uninitialised memory"), this.guest_memory_size = size, this.memory_size[0] = pool_size;
   let memory_offset = this.allocate_memory(pool_size);
-  this.ram_init(size / RAM_EXTENT_SIZE, pool_size / RAM_EXTENT_SIZE), this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size), this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
+  this.ram_init(size / RAM_PAGE_SIZE, pool_size / RAM_PAGE_SIZE), this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size), this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
 };
 CPU23.prototype.init = function(settings, device_bus) {
   this.ram_store = settings.ram_store, this.jit_modules = settings.jit_modules, this.create_memory(
@@ -12436,8 +12435,8 @@ function V86(options) {
       cpu.mmap_write128(addr, value0, value1, value2, value3);
     },
     // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
-    ram_load: (extent, ptr) => +options.ram_store.load(extent, new Uint8Array(wasm_memory.buffer, ptr, 65536)),
-    ram_store: (extent, ptr) => options.ram_store.store(extent, new Uint8Array(wasm_memory.buffer, ptr, 65536)),
+    ram_load: (page, ptr) => +options.ram_store.load(page, new Uint8Array(wasm_memory.buffer, ptr, 4096)),
+    ram_store: (page, ptr) => options.ram_store.store(page, new Uint8Array(wasm_memory.buffer, ptr, 4096)),
     log_from_wasm: function(offset, len) {
       let str = read_sized_string_from_mem(wasm_memory, offset, len);
       2;
