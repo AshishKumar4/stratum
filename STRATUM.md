@@ -23,6 +23,8 @@ earlier run found in a page, so that the same module is generated.
 
 **Several cpus** (`src/rust/cpu/smp.rs`, `options.cpu_count`). Up to 8, executed one at a time.
 Each has its own local APIC; interrupts are routed by destination; INIT and startup IPIs work.
+A cpu that executes PAUSE ends its time slice there, in the interpreter and in compiled code:
+it waits for another cpu, and SeaBIOS gives up and retakes a lock in one block while it does.
 
 **An AHCI controller** (`src/ahci.js`, `options.ahci`) with SATA disks on the same buffer
 interface as the IDE disks.

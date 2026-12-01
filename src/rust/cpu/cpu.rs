@@ -3447,8 +3447,10 @@ unsafe fn run_main_loop() -> f64 {
         }
     }
 
+    let mut iterations_without_work = 0;
     loop {
-        let done = work().wrapping_sub(start_work);
+        let work_before = work();
+        let done = work_before.wrapping_sub(start_work);
         if MAIN_LOOP_WORK == 0 {
             do_many_cycles(LOOP_COUNTER as u32);
         }
@@ -3471,6 +3473,13 @@ unsafe fn run_main_loop() -> f64 {
             if !smp::schedule() {
                 return t;
             }
+            // Time does not pass in this loop for a host that derives it from the work done.
+            // Cpus that want to run and then execute nothing would keep the loop going forever
+            iterations_without_work =
+                if work() == work_before { iterations_without_work + 1 } else { 0 };
+            if iterations_without_work > smp::cpu_count() {
+                return 0.0;
+            }
         }
         else {
             smp::deliver_pending_nmi();
@@ -3492,6 +3501,7 @@ unsafe fn do_many_cycles(limit: u32) {
     let start_work = work();
     while work().wrapping_sub(start_work) < limit
         && !*in_hlt
+        && !smp::paused()
         && !ram::host_sync_needed()
     {
         ram::safe_point();

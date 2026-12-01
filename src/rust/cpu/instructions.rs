@@ -6,6 +6,7 @@ use crate::cpu::cpu::*;
 use crate::cpu::fpu::*;
 use crate::cpu::global_pointers::*;
 use crate::cpu::misc_instr::*;
+use crate::cpu::smp;
 use crate::cpu::string::*;
 use crate::prefix;
 use crate::softfloat::F80;
@@ -991,7 +992,13 @@ pub unsafe fn instr32_8F_0_mem(modrm_byte: i32) {
 }
 pub unsafe fn instr32_8F_0_reg(r: i32) { write_reg32(r, return_on_pagefault!(pop32s())); }
 
-pub unsafe fn instr_90() {}
+pub unsafe fn instr_90() {
+    if *prefixes & prefix::PREFIX_F3 != 0 {
+        // pause
+        smp::smp_pause();
+        after_block_boundary();
+    }
+}
 pub unsafe fn instr16_91() { xchg16r(CX); }
 pub unsafe fn instr32_91() { xchg32r(ECX); }
 pub unsafe fn instr16_92() { xchg16r(DX); }

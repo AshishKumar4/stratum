@@ -151,6 +151,21 @@ unsafe fn wants_to_run(cpu: usize) -> bool {
 
 /// Whether a cpu other than the one that executes has something to do. A device that raises
 /// an interrupt while the machine idles uses this to get the main loop going again
+/// The cpu that executes has run PAUSE: it waits for another cpu.
+static mut PAUSED: bool = false;
+
+/// PAUSE ends the time slice of the cpu, so that the one it waits for gets to run. Without this
+/// a cpu that gives up a lock and takes it again in one block (SeaBIOS does, while it waits for
+/// the other cpus to start) never lets go of it where a time slice can end.
+#[no_mangle]
+pub unsafe fn smp_pause() {
+    if cpu_count() > 1 {
+        PAUSED = true;
+    }
+}
+
+pub unsafe fn paused() -> bool { PAUSED }
+
 pub unsafe fn other_cpu_wants_to_run() -> bool {
     (0..cpu_count()).any(|cpu| cpu != current() && wants_to_run(cpu))
 }
@@ -158,6 +173,7 @@ pub unsafe fn other_cpu_wants_to_run() -> bool {
 /// Between two time slices: give the next cpu that has something to do its turn. Returns false
 /// if none has, which means that the machine idles until an interrupt.
 pub unsafe fn schedule() -> bool {
+    PAUSED = false;
     if SMP.pending_init[current()] != 0 {
         let cpu = current();
         let startup = SMP.pending_startup[cpu];

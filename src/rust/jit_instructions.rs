@@ -4448,7 +4448,12 @@ pub fn instr32_0F8D_jit(_ctx: &mut JitContext, _imm: u32) {}
 pub fn instr32_0F8E_jit(_ctx: &mut JitContext, _imm: u32) {}
 pub fn instr32_0F8F_jit(_ctx: &mut JitContext, _imm: u32) {}
 
-pub fn instr_90_jit(_ctx: &mut JitContext) {}
+pub fn instr_90_jit(ctx: &mut JitContext) {
+    if ctx.cpu.prefixes & PREFIX_F3 != 0 {
+        // pause. The block ends here (see instr_F3_analyze)
+        ctx.builder.call_fn0("smp_pause");
+    }
+}
 
 fn gen_xchg_reg16(ctx: &mut JitContext, r: u32) {
     codegen::gen_get_reg16(ctx, r);

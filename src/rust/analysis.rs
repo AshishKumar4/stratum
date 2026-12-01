@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+use crate::cpu::memory;
 use crate::cpu_context::CpuContext;
 use crate::gen;
 use crate::modrm;
@@ -96,7 +97,12 @@ pub fn instr_F2_analyze(cpu: &mut CpuContext, analysis: &mut Analysis) {
 }
 pub fn instr_F3_analyze(cpu: &mut CpuContext, analysis: &mut Analysis) {
     cpu.prefixes |= PREFIX_F3;
-    analyze_step_handle_prefix(cpu, analysis)
+    // PAUSE ends a block: a cpu that waits for another one gives way there (see smp_pause)
+    let is_pause = memory::read8(cpu.eip) == 0x90;
+    analyze_step_handle_prefix(cpu, analysis);
+    if is_pause {
+        analysis.ty = AnalysisType::BlockBoundary;
+    }
 }
 
 pub fn modrm_analyze(ctx: &mut CpuContext, modrm_byte: u8) { modrm::skip(ctx, modrm_byte); }
