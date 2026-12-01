@@ -99,6 +99,8 @@ static mut EXTENT_STORED: [u8; MAX_EXTENTS / 8] = [0; MAX_EXTENTS / 8];
 static mut SLOT_EXTENT: Vec<u32> = Vec::new();
 static mut SLOT_FLAGS: Vec<u8> = Vec::new();
 static mut SLOT_EPOCH: Vec<u32> = Vec::new();
+/// The pages of the extent in a slot that the guest has used since it was loaded, one bit each.
+static mut SLOT_PAGES_USED: Vec<u16> = Vec::new();
 /// Scratch for eviction: slots that a TLB entry maps into.
 static mut SLOT_IN_TLB: Vec<u8> = Vec::new();
 
@@ -128,6 +130,10 @@ pub struct Stats {
     pub evictions_written: u32,
     pub restarts: u32,
     pub tlb_flushes: u32,
+    /// Of the pages of the extents that left the pool, how many the guest had used
+    pub evicted_pages_used: u32,
+    /// Pages with compiled code that left the pool: their code is generated again
+    pub evicted_code_pages: u32,
 }
 
 static mut STATS: Stats = Stats {
@@ -140,6 +146,8 @@ static mut STATS: Stats = Stats {
     evictions_written: 0,
     restarts: 0,
     tlb_flushes: 0,
+    evicted_pages_used: 0,
+    evicted_code_pages: 0,
 };
 
 /// Set up the pool. `memory::allocate_memory` has allocated `pool_slots`
@@ -161,6 +169,7 @@ pub unsafe fn ram_init(logical_extents: u32, pool_slots: u32) {
     SLOT_EXTENT = vec![0; pool_slots as usize];
     SLOT_FLAGS = vec![0; pool_slots as usize];
     SLOT_EPOCH = vec![0; pool_slots as usize];
+    SLOT_PAGES_USED = vec![0; pool_slots as usize];
     SLOT_IN_TLB = vec![0; pool_slots as usize];
     FREE_SLOTS = pool_slots - PINNED_EXTENTS;
     FREE_SCAN = PINNED_EXTENTS;
@@ -236,6 +245,7 @@ pub unsafe fn host(gpa: u32, for_writing: bool) -> Option<u32> {
     };
     SLOT_FLAGS[slot as usize] |= SLOT_REFERENCED | if for_writing { SLOT_DIRTY } else { 0 };
     SLOT_EPOCH[slot as usize] = EPOCH;
+    SLOT_PAGES_USED[slot as usize] |= 1 << (gpa >> 12 & (PAGES_PER_EXTENT - 1));
     Some(slot << EXTENT_SHIFT | gpa & (EXTENT_SIZE - 1))
 }
 
@@ -354,8 +364,11 @@ unsafe fn evict(count: u32, flush_tlb: bool, within_write_budget: bool) -> u32 {
             let page = Page::page_of((slot << EXTENT_SHIFT) + (page << 12));
             if jit::jit_page_has_code(page) {
                 jit::jit_dirty_page(page);
+                STATS.evicted_code_pages += 1;
             }
         }
+        STATS.evicted_pages_used += SLOT_PAGES_USED[slot as usize].count_ones();
+        SLOT_PAGES_USED[slot as usize] = 0;
         EXTENT_SLOT[extent as usize] = NOT_RESIDENT;
         SLOT_FLAGS[slot as usize] = SLOT_STALE;
         FREE_SLOTS += 1;
@@ -408,6 +421,9 @@ pub unsafe fn restart_instruction(jit: bool) {
     }
     else {
         *crate::cpu::global_pointers::instruction_pointer = *crate::cpu::global_pointers::previous_ip;
+        // The interpreter leaves its loop: it would run the instruction again and again, up to
+        // its limit of iterations, before it got to the safe point that frees a slot
+        cpu::jit_block_boundary = true;
     }
 }
 

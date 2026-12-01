@@ -2158,6 +2158,13 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     }
 }
 
+/// Instructions that the interpreter executed in pages whose code was generated and that the
+/// host had no module for: what an engine that is loaded with those modules would run compiled.
+static mut UNAVAILABLE_WORK: f64 = 0.0;
+
+#[no_mangle]
+pub unsafe fn get_unavailable_work() -> f64 { UNAVAILABLE_WORK }
+
 pub fn jit_increase_hotness_and_maybe_compile(
     virt_address: i32,
     phys_address: u32,
@@ -2172,7 +2179,11 @@ pub fn jit_increase_hotness_and_maybe_compile(
     let mut ctx = get_jit_state();
     let is_compiling = ctx.compiling.is_some();
     let page = Page::page_of(phys_address);
-    let threshold = JIT_THRESHOLD << ctx.unavailable.get(&page).map_or(0, |&n| n.min(6));
+    let unavailable = ctx.unavailable.get(&page).copied();
+    if unavailable.is_some() {
+        unsafe { UNAVAILABLE_WORK += heat as f64 };
+    }
+    let threshold = JIT_THRESHOLD << unavailable.map_or(0, |n| n.min(6));
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);

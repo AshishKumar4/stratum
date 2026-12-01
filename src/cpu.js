@@ -520,11 +520,12 @@ CPU.prototype.video_memory_restore = function(load)
 /**
  * @return {{ pool_extents: number, free_extents: number, dirty_extents: number, loads: number,
  *            zero_fills: number, evictions: number, evictions_written: number,
- *            restarts: number, tlb_flushes: number }}
+ *            restarts: number, tlb_flushes: number,
+ *            evicted_pages_used: number, evicted_code_pages: number }}
  */
 CPU.prototype.ram_get_stats = function()
 {
-    const stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 9);
+    const stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 11);
     return {
         pool_extents: stats[0],
         free_extents: stats[1],
@@ -535,6 +536,8 @@ CPU.prototype.ram_get_stats = function()
         evictions_written: stats[6],
         restarts: stats[7],
         tlb_flushes: stats[8],
+        evicted_pages_used: stats[9],
+        evicted_code_pages: stats[10],
     };
 };
 
@@ -654,6 +657,8 @@ CPU.prototype.wasm_patch = function()
     this.clock_begin = get_import("clock_begin");
     this.clock_now = get_import("clock_now");
     this.clock_end = get_import("clock_end");
+    this.get_interpreted_work = get_import("get_interpreted_work");
+    this.get_unavailable_work = get_import("get_unavailable_work");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");

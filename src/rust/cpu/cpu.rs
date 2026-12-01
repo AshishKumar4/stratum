@@ -3299,6 +3299,7 @@ pub unsafe fn cycle_internal() {
 
         let initial_instruction_counter = *instruction_counter;
         jit_run_interpreted(phys_addr);
+        INTERPRETED_WORK += (*instruction_counter - initial_instruction_counter) as f64;
 
         jit::jit_increase_hotness_and_maybe_compile(
             initial_eip,
@@ -4784,6 +4785,12 @@ static mut CLOCK_MAX_AHEAD: f64 = 0.0;
 static mut CLOCK_MS_PER_WORK: f64 = 0.0;
 static mut CLOCK_LAST_WORK: u32 = 0;
 static mut CLOCK_WORK_DONE: f64 = 0.0;
+
+/// Instructions that the interpreter executed: the rest ran as compiled code.
+static mut INTERPRETED_WORK: f64 = 0.0;
+
+#[no_mangle]
+pub unsafe fn get_interpreted_work() -> f64 { INTERPRETED_WORK }
 
 /// All times in milliseconds.
 #[no_mangle]
