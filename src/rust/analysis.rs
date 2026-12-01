@@ -1,6 +1,5 @@
 #![allow(non_snake_case)]
 
-use crate::cpu::memory;
 use crate::cpu_context::CpuContext;
 use crate::gen;
 use crate::modrm;
@@ -39,11 +38,13 @@ pub fn analyze_step(mut cpu: &mut CpuContext) -> Analysis {
 }
 
 pub fn analyze_step_handle_prefix(cpu: &mut CpuContext, analysis: &mut Analysis) {
-    gen::analyzer::analyzer(
-        cpu.read_imm8() as u32 | (cpu.osize_32() as u32) << 8,
-        cpu,
-        analysis,
-    )
+    let opcode = cpu.read_imm8() as u32;
+    gen::analyzer::analyzer(opcode | (cpu.osize_32() as u32) << 8, cpu, analysis);
+    if opcode == 0x90 && cpu.prefixes & PREFIX_F3 != 0 {
+        // PAUSE, with whatever other prefixes, ends a block: a cpu that waits for another one
+        // gives way there (see smp_pause)
+        analysis.ty = AnalysisType::BlockBoundary;
+    }
 }
 pub fn analyze_step_handle_segment_prefix(
     segment: u32,
@@ -97,12 +98,7 @@ pub fn instr_F2_analyze(cpu: &mut CpuContext, analysis: &mut Analysis) {
 }
 pub fn instr_F3_analyze(cpu: &mut CpuContext, analysis: &mut Analysis) {
     cpu.prefixes |= PREFIX_F3;
-    // PAUSE ends a block: a cpu that waits for another one gives way there (see smp_pause)
-    let is_pause = memory::read8(cpu.eip) == 0x90;
-    analyze_step_handle_prefix(cpu, analysis);
-    if is_pause {
-        analysis.ty = AnalysisType::BlockBoundary;
-    }
+    analyze_step_handle_prefix(cpu, analysis)
 }
 
 pub fn modrm_analyze(ctx: &mut CpuContext, modrm_byte: u8) { modrm::skip(ctx, modrm_byte); }
