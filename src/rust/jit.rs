@@ -188,11 +188,10 @@ enum CompilingPageState {
 struct JitState {
     wasm_builder: WasmBuilder,
 
-    // as an alternative to HashSet, we could use a bitmap of 4096 bits here
-    // (faster, but uses much more memory)
-    // or a compressed bitmap (likely faster)
-    // or HashSet<u32> rather than nested
-    entry_points: FastMap<Page, (u32, FastSet<u16>)>,
+    // For each page with code that was interpreted: the instructions interpreted in it since
+    // it was last generated, and its entry points, each with the instructions that were ever
+    // interpreted from it (see HOT_ENTRY_SHARE)
+    entry_points: FastMap<Page, (u32, FastMap<u16, u32>)>,
     pages: FastMap<Page, PageInfo>,
     wasm_table_index_free_list: Vec<WasmTableIndex>,
     compiling: Option<(WasmTableIndex, CompilingPageState)>,
@@ -534,7 +533,7 @@ fn jit_find_basic_blocks(
                 };
 
                 if entry_points
-                    .iter()
+                    .keys()
                     .all(|entry_point| existing_entry_points.contains(entry_point))
                 {
                     page_blacklist.insert(phys_page);
@@ -550,7 +549,7 @@ fn jit_find_basic_blocks(
 
                 *hotness = 0;
 
-                let mut entry_points: Vec<u16> = entry_points.iter().copied().collect();
+                let mut entry_points: Vec<u16> = entry_points.keys().copied().collect();
                 entry_points.sort_unstable();
                 for addr_low in entry_points {
                     let addr = virt_target & !0xFFF | addr_low as i32;
@@ -905,7 +904,7 @@ fn jit_analyze_and_generate(
     };
 
     if entry_points
-        .iter()
+        .keys()
         .all(|entry_point| existing_entry_points.contains(entry_point))
     {
         profiler::stat_increment(stat::COMPILE_SKIPPED_NO_NEW_ENTRY_POINTS);
@@ -935,7 +934,7 @@ fn jit_analyze_and_generate(
     dbg_assert!(
         cpu::translate_address_read_no_side_effects(virt_entry_point).unwrap() == phys_entry_point
     );
-    let mut page_offsets: Vec<u16> = entry_points.iter().copied().collect();
+    let mut page_offsets: Vec<u16> = entry_points.keys().copied().collect();
     page_offsets.sort_unstable();
 
     unsafe {
@@ -1091,7 +1090,7 @@ fn jit_analyze_and_generate(
         });
         ctx.entry_points
             .entry(p)
-            .or_insert_with(|| (0, FastSet::default()));
+            .or_insert_with(|| (0, FastMap::default()));
     }
     for &(addr, state) in &entries {
         let code = page_info.get_mut(&Page::page_of(addr)).unwrap();
@@ -2177,6 +2176,16 @@ static mut UNAVAILABLE_WORK: f64 = 0.0;
 #[no_mangle]
 pub unsafe fn get_unavailable_work() -> f64 { UNAVAILABLE_WORK }
 
+/// A module has the entry points of its page from which at least one in this many of the
+/// interpreted instructions of the page began, beside the ones that the page has code for
+/// already. The others stay interpreted until they are that hot. A module of all entry points
+/// that were ever seen is mostly code that hardly runs, and a host holds few megabytes of
+/// modules: when a Linux desktop opened a terminal, modules were 20.7 MiB in all and the 4 MiB
+/// that were worth most left 24.1 % of the instructions interpreted. With 64 here, 12.8 MiB
+/// and 18.9 %; with 16, 21.3 %; with 4, 33.6 %; with 256, 20.3 %. A file manager: 29.1 % and
+/// 21.8 %.
+const HOT_ENTRY_SHARE: u64 = 64;
+
 pub fn jit_increase_hotness_and_maybe_compile(
     virt_address: i32,
     phys_address: u32,
@@ -2200,11 +2209,12 @@ pub fn jit_increase_hotness_and_maybe_compile(
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
-        (0, FastSet::default())
+        (0, FastMap::default())
     });
 
     if !is_near_end_of_page(phys_address) {
-        entry_points.insert(phys_address as u16 & 0xFFF);
+        let from_here = entry_points.entry(phys_address as u16 & 0xFFF).or_insert(0);
+        *from_here = from_here.saturating_add(heat);
     }
 
     *hotness += heat;
@@ -2238,13 +2248,51 @@ pub fn jit_increase_hotness_and_maybe_compile(
                     known.len() as u32,
                 )
             };
-            entry_points.extend(
-                known[..known_count as usize]
-                    .iter()
-                    .filter(|&&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32)),
-            );
+            let known: FastSet<u16> = known[..known_count as usize]
+                .iter()
+                .copied()
+                .filter(|&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32))
+                .collect();
+            let coded: FastSet<u16> = ctx
+                .pages
+                .get(&page)
+                .map_or(FastSet::default(), |info| info.entry_points.iter().map(|x| x.0).collect());
 
-            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key, interpreted)
+            // The module of a page is generated from the entry points that ctx.entry_points
+            // has for it (jit_find_basic_blocks takes them from there for every page that it
+            // reaches). So the ones that the module is to leave out wait outside meanwhile
+            let mut left_out: Vec<(u16, u32)> = Vec::new();
+            if let Some((_, entry_points)) = ctx.entry_points.get_mut(&page) {
+                for &offset in &known {
+                    entry_points.entry(offset).or_insert(0);
+                }
+                let here = phys_address as u16 & 0xFFF;
+                let all: u64 = entry_points.values().map(|&from| from as u64).sum();
+                let hot = |from: u32| from as u64 * HOT_ENTRY_SHARE >= all;
+                // A page without code, of which the host has a module: generated from exactly
+                // the entry points of that module, this is the same module, and the host
+                // finds it. With the entry points that only this run has seen it would be
+                // another one, which no host has, and the page would stay interpreted
+                let as_stored = coded.is_empty() && !known.is_empty();
+                entry_points.retain(|offset, from| {
+                    let wanted = if as_stored {
+                        known.contains(offset)
+                    }
+                    else {
+                        *offset == here || coded.contains(offset) || known.contains(offset) || hot(*from)
+                    };
+                    if !wanted {
+                        left_out.push((*offset, *from));
+                    }
+                    wanted
+                });
+            }
+
+            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key, interpreted);
+
+            if let Some((_, entry_points)) = ctx.entry_points.get_mut(&page) {
+                entry_points.extend(left_out);
+            }
         }
         else {
             profiler::stat_increment(stat::COMPILE_WRONG_ADDRESS_SPACE);
