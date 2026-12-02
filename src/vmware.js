@@ -115,6 +115,9 @@ export function VMwareMouse(cpu, bus)
         this.last_x = x;
         this.last_y = y;
         this.push_absolute(0, true);
+        // The guest reads the position when its mouse interrupts. A host that reports
+        // positions only, without the movement between them, would never be read
+        if(this.queue.length) this.cpu.devices.ps2.mouse_notify();
     }, this);
 
     this.bus.register("mouse-delta", function(data)

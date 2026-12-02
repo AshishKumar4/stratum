@@ -335,6 +335,18 @@ PS2.prototype.mouse_send_delta = function(delta_x, delta_y)
     }
 };
 
+/**
+ * A packet without movement. The driver of an absolute pointing device (vmware.js) reads the
+ * position from that device each time the mouse interrupts.
+ */
+PS2.prototype.mouse_notify = function()
+{
+    if(this.have_mouse && this.use_mouse && this.mouse_stream_active())
+    {
+        this.send_mouse_packet(0, 0);
+    }
+};
+
 PS2.prototype.mouse_send_click = function(left, middle, right)
 {
     if(!this.have_mouse || !this.use_mouse)
