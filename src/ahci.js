@@ -151,7 +151,9 @@ export function AHCIController(cpu, disks)
             this.write32(register, this.read32(register) & ~(0xFF << shift) | value << shift);
         },
         addr => this.read32(offset(addr)),
-        (addr, value) => this.write32(offset(addr), value));
+        (addr, value) => this.write32(offset(addr), value),
+        // A command reads its tables and its data from guest memory when it is issued
+        addr => offset(addr) >= HBA_PORTS && (offset(addr) & HBA_PORT_SIZE - 1 & ~3) === PORT_CI);
 
     cpu.devices.pci.register_device(this);
 }

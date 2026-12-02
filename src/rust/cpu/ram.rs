@@ -40,6 +40,23 @@
 //! A safe point is a moment when no host address is live: between two units of
 //! guest execution in the main loop, and any device access that arrives while
 //! the main loop is not running.
+//!
+//! A store that is still filled. A guest that continues from a copy of another
+//! can run before its host has all of the copy (`ram_set_filling`): the host
+//! says which pages it does not have yet (`ram_pending`), and guest execution
+//! waits for one where it touches it (`ram_await`). The host suspends the
+//! WebAssembly stack for that, which works only where no frame of the host
+//! lies between the main loop and the fault. So while the store is filled,
+//! nothing that the host calls from inside the main loop may touch a page that
+//! can be pending:
+//!
+//! - a write that makes a device of the host copy guest memory waits for the
+//!   whole store first (`IO.register_write_copying` in io.js, starter.js),
+//! - interrupts that such a device raises are delivered by the main loop, not
+//!   inside its call (`handle_irqs_from_device` in cpu.rs).
+//!
+//! A page that is needed elsewhere all the same ends the guest with an error
+//! of the host (`ram_unavailable`), never with wrong content.
 
 use crate::cpu::cpu;
 use crate::cpu::global_pointers::{memory_size, tlb_data};
@@ -57,6 +74,13 @@ mod ext {
         pub fn ram_load(page: u32, ptr: u32) -> i32;
         /// Persist the page at `ptr`.
         pub fn ram_store(page: u32, ptr: u32);
+        /// Nonzero while the store does not know yet what the page holds (see `ram_set_filling`).
+        pub fn ram_pending(page: u32) -> i32;
+        /// Returns when the store knows the page. The host suspends the WebAssembly stack for
+        /// it, which it can only do where no call of the host lies below (see `fault`).
+        pub fn ram_await(page: u32);
+        /// A page that is pending was needed where nothing can wait. Does not return.
+        pub fn ram_unavailable(page: u32);
     }
 }
 
@@ -123,6 +147,11 @@ static mut WRITES_SINCE_SYNC: u32 = 0;
 static mut NO_RESTART: u32 = 0;
 /// True inside the main loop, where host addresses may be live.
 static mut IN_MAIN_LOOP: bool = false;
+/// The host still fills its store, for a guest that continues from a copy of another: a stored
+/// page may be pending.
+static mut FILLING: bool = false;
+/// Depth of device accesses: calls of the host into this module.
+static mut DEVICE_ACCESS: u32 = 0;
 
 #[repr(C)]
 pub struct Stats {
@@ -218,6 +247,23 @@ pub unsafe fn ram_restore() {
 #[no_mangle]
 pub unsafe fn ram_stored_bitmap() -> u32 { &raw mut PAGE_STORED as u32 }
 
+/// Scratch for `ram_resident_bitmap`.
+static mut PAGE_RESIDENT: [u8; MAX_PAGES / 8] = [0; MAX_PAGES / 8];
+
+/// One bit per page: the page is in the pool, so the guest used it of late. Valid until the
+/// next call.
+#[no_mangle]
+pub unsafe fn ram_resident_bitmap() -> u32 {
+    #[allow(static_mut_refs)]
+    PAGE_RESIDENT.fill(0);
+    for page in 0..LOGICAL_PAGES {
+        if PAGE_FRAME[page as usize] != NOT_RESIDENT {
+            PAGE_RESIDENT[(page >> 3) as usize] |= 1 << (page & 7);
+        }
+    }
+    &raw mut PAGE_RESIDENT as u32
+}
+
 #[no_mangle]
 pub unsafe fn ram_stats() -> u32 {
     STATS.pool_frames = POOL_FRAMES;
@@ -262,6 +308,17 @@ pub unsafe fn touch(host_address: u32) {
 
 #[cold]
 unsafe fn fault(page: u32) -> Option<u32> {
+    if FILLING && is_stored(page) && ext::ram_pending(page) != 0 {
+        // Guest execution waits, whatever it is in the middle of: the host suspends the whole
+        // stack. A device of the host that got here cannot be suspended; the host keeps its
+        // devices from guest memory while it fills the store
+        if IN_MAIN_LOOP && DEVICE_ACCESS == 0 {
+            ext::ram_await(page)
+        }
+        else {
+            ext::ram_unavailable(page)
+        }
+    }
     let frame = if OVERCOMMITTED { allocate_frame(page)? } else { page };
     FREE_FRAMES -= 1;
     let host = memory::mem8 as u32 + (frame << PAGE_SHIFT);
@@ -397,6 +454,12 @@ pub unsafe fn host_sync_needed() -> bool {
 #[no_mangle]
 pub unsafe fn ram_writes_synced() { WRITES_SINCE_SYNC = 0 }
 
+/// The host fills its store while the guest runs, or has finished (see `fault`).
+#[no_mangle]
+pub unsafe fn ram_set_filling(filling: bool) { FILLING = filling }
+
+pub unsafe fn filling() -> bool { FILLING }
+
 /// No host address is live here: the free list may be refilled and the TLB
 /// flushed for it.
 #[inline]
@@ -458,7 +521,9 @@ pub unsafe fn ram_host(gpa: u32, for_writing: bool) -> u32 {
         NOT_RESIDENT => false,
         frame => FRAME_EPOCH[frame as usize - 1] == EPOCH,
     };
+    DEVICE_ACCESS += 1;
     let host = host_committed(gpa, for_writing);
+    DEVICE_ACCESS -= 1;
     if !in_use {
         FRAME_EPOCH[(host >> PAGE_SHIFT) as usize] = EPOCH.wrapping_sub(1);
     }

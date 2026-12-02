@@ -320,6 +320,7 @@ export function IDEController(cpu, bus, ide_config)
         const control_base1 = has_secondary ? this.secondary.control_base : 0;
 
         this.name = "ide";
+
         this.pci_id = 0x1E << 3;
         this.pci_space = [
             vendor_id & 0xFF, vendor_id >> 8, device_id & 0xFF, device_id >> 8, 0x05, 0x00, 0xA0, 0x02,
@@ -391,6 +392,7 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
     this.control_base = control_base;
     this.irq = irq;
     this.name = "ide" + channel_nr;
+
 
     const master_cfg = channel_config ? channel_config[0] : undefined;
     const slave_cfg = channel_config ? channel_config[1] : undefined;
@@ -508,6 +510,9 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
     {
         this.current_interface.write_data_port32(data);
     });
+    // The last word of an ATAPI packet runs the command, and one that has its answer at once
+    // copies it to guest memory when the transfer has been started (do_atapi_dma)
+    cpu.io.register_write_copying(this.command_base | ATA_REG_DATA);
 
     cpu.io.register_write(this.command_base | ATA_REG_FEATURES, this, function(data)
     {
@@ -624,6 +629,8 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
         this, this.dma_read_command8, undefined, this.dma_read_command);
     cpu.io.register_write(bus_master_base | BMI_REG_COMMAND,
         this, this.dma_write_command8, undefined, this.dma_write_command);
+    // The start of a transfer copies between the device and guest memory
+    cpu.io.register_write_copying(bus_master_base | BMI_REG_COMMAND);
 
     // read/write Bus Master IDE Status register
     cpu.io.register_read(bus_master_base | BMI_REG_STATUS,

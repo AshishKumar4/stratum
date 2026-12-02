@@ -240,6 +240,7 @@ export function VirtIO(cpu, options)
 
     this.name = options.name;
 
+
     // Feature bits grouped in dwords, dword selected by decive_feature_select.
     this.device_feature_select = 0;
     this.driver_feature_select = 0;
@@ -840,15 +841,19 @@ VirtIO.prototype.init_capabilities = function(capabilities)
                         this.cpu.io.register_read(port + 2, this, shim_read8_on_32);
                         this.cpu.io.register_read(port + 3, this, shim_read8_on_32);
                         this.cpu.io.register_write(port, this, undefined, undefined, write);
+                        this.cpu.io.register_write_copying(port);
                         break;
                     case 2:
                         this.cpu.io.register_read(port, this, shim_read8_on_16, read, shim_read32_on_16);
                         this.cpu.io.register_read(port + 1, this, shim_read8_on_16);
+                        // A notification makes the device read its queue in guest memory
                         this.cpu.io.register_write(port, this, undefined, write);
+                        this.cpu.io.register_write_copying(port);
                         break;
                     case 1:
                         this.cpu.io.register_read(port, this, read);
                         this.cpu.io.register_write(port, this, write);
+                        this.cpu.io.register_write_copying(port);
                         break;
                     default:
                         dbg_assert(false,

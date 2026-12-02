@@ -23,6 +23,9 @@ export function IO(cpu)
     /** @const @type {CPU} */
     this.cpu = cpu;
 
+    /** @const Blocks of memory-mapped devices that copy guest memory, with their test (see mmap_register) */
+    this.mmap_copying = new Map();
+
     for(var i = 0; i < 0x10000; i++)
     {
         this.ports[i] = this.create_empty_entry();
@@ -70,6 +73,8 @@ IO.prototype.create_empty_entry = function()
         write32: this.empty_port_write,
 
         device: undefined,
+        // See register_write_copying
+        copies_guest_memory: false,
     };
 };
 
@@ -283,7 +288,11 @@ IO.prototype.mmap_write32_shim = function(addr, value)
  * @param {*=} read_func32
  * @param {*=} write_func32
  */
-IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_func32, write_func32)
+/**
+ * @param {function(number):boolean=} copies_guest_memory Whether a write to the address makes
+ *     the device read or write guest memory at once (see register_write_copying)
+ */
+IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_func32, write_func32, copies_guest_memory)
 {
     dbg_log("mmap_register addr=" + h(addr >>> 0, 8) + " size=" + h(size, 8), LOG_IO);
 
@@ -304,11 +313,30 @@ IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_
         this.cpu.memory_map_write8[aligned_addr] = write_func8;
         this.cpu.memory_map_read32[aligned_addr] = read_func32;
         this.cpu.memory_map_write32[aligned_addr] = write_func32;
+        if(copies_guest_memory) this.mmap_copying.set(aligned_addr, copies_guest_memory);
 
         size -= MMAP_BLOCK_SIZE;
     }
 };
 
+
+/**
+ * A write to this port makes its device read or write guest memory at once: a command that
+ * takes its data from there, not one whose data comes later. A host that fills its memory
+ * store while the guest runs holds such a write until the store is full (see starter.js); the
+ * device could not wait for a page in the middle of its work.
+ */
+IO.prototype.register_write_copying = function(port_addr)
+{
+    this.ports[port_addr].copies_guest_memory = true;
+};
+
+/** A write to this address makes its device read or write guest memory at once. */
+IO.prototype.mmap_copies_guest_memory = function(addr)
+{
+    const copies = this.mmap_copying.get(addr >>> MMAP_BLOCK_BITS);
+    return copies !== undefined && copies(addr);
+};
 
 IO.prototype.port_write8 = function(port_addr, data)
 {

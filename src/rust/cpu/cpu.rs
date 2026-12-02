@@ -4746,13 +4746,26 @@ unsafe fn pic_call_irq(interrupt_nr: u8) {
     call_interrupt_vector(interrupt_nr as i32, false, None);
 }
 
+/// A device of the host has changed an interrupt line: an interrupt that is due is delivered at
+/// once. Not while the host fills its memory store (see ram.rs): delivery reads guest memory,
+/// and under a call of the host it could not wait for a page. The main loop delivers it then,
+/// as it does after every stretch of execution, and a cpu that is halted is woken for it.
+unsafe fn handle_irqs_from_device() {
+    if !ram::filling() {
+        handle_irqs()
+    }
+    else if *in_hlt {
+        js::stop_idling()
+    }
+}
+
 #[no_mangle]
 unsafe fn device_raise_irq(i: u8) {
     pic::set_irq(i);
     if *acpi_enabled {
         ioapic::set_irq(i);
     }
-    handle_irqs();
+    handle_irqs_from_device();
     if smp::cpu_count() > 1 && smp::other_cpu_wants_to_run() {
         // The interrupt is for a cpu that the main loop has to switch to
         js::stop_idling();
@@ -4765,7 +4778,7 @@ unsafe fn device_lower_irq(i: u8) {
     if *acpi_enabled {
         ioapic::clear_irq(i);
     }
-    handle_irqs()
+    handle_irqs_from_device()
 }
 
 /// A host that cannot read a clock while the cpu runs derives time from the work that the cpu

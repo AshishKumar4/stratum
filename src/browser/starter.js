@@ -76,6 +76,23 @@ export function V86(options)
 
     const wasm_table = new WebAssembly.Table({ element: "anyfunc", initial: WASM_TABLE_SIZE + WASM_TABLE_OFFSET });
 
+    // A host that fills its memory store while the guest runs (options.ram_store.wait): guest
+    // execution waits for a page, and for the whole store before a write that makes a device
+    // copy guest memory (IO.register_write_copying), with its WebAssembly stack suspended
+    const waits_for_ram = !!(options.ram_store && options.ram_store.wait);
+    const suspending = f => waits_for_ram ? new WebAssembly["Suspending"](f) : f;
+    const when_filled = (copies_guest_memory, write) =>
+    {
+        const filled = copies_guest_memory ? options.ram_store.filled() : null;
+        return filled ? filled.then(write) : write();
+    };
+    const port_write = write => suspending(waits_for_ram ?
+        (addr, value) => when_filled(cpu.io.ports[addr].copies_guest_memory, () => write(addr, value)) :
+        write);
+    const mmap_write = write => suspending(waits_for_ram ?
+        (addr, ...value) => when_filled(cpu.io.mmap_copies_guest_memory(addr), () => write(addr, ...value)) :
+        write);
+
     const wasm_shared_funcs = {
         "cpu_exception_hook": n => this.cpu_exception_hook(n),
         "run_hardware_timers": function(a, t) { return cpu.run_hardware_timers(a, t); },
@@ -88,25 +105,38 @@ export function V86(options)
         "io_port_read8": function(addr) { return cpu.io.port_read8(addr); },
         "io_port_read16": function(addr) { return cpu.io.port_read16(addr); },
         "io_port_read32": function(addr) { return cpu.io.port_read32(addr); },
-        "io_port_write8": function(addr, value) { cpu.io.port_write8(addr, value); },
-        "io_port_write16": function(addr, value) { cpu.io.port_write16(addr, value); },
-        "io_port_write32": function(addr, value) { cpu.io.port_write32(addr, value); },
+        "io_port_write8": port_write((addr, value) => { cpu.io.port_write8(addr, value); }),
+        "io_port_write16": port_write((addr, value) => { cpu.io.port_write16(addr, value); }),
+        "io_port_write32": port_write((addr, value) => { cpu.io.port_write32(addr, value); }),
 
         "mmap_read8": function(addr) { return cpu.mmap_read8(addr); },
         "mmap_read32": function(addr) { return cpu.mmap_read32(addr); },
-        "mmap_write8": function(addr, value) { cpu.mmap_write8(addr, value); },
-        "mmap_write16": function(addr, value) { cpu.mmap_write16(addr, value); },
-        "mmap_write32": function(addr, value) { cpu.mmap_write32(addr, value); },
-        "mmap_write64": function(addr, value0, value1) { cpu.mmap_write64(addr, value0, value1); },
-        "mmap_write128": function(addr, value0, value1, value2, value3) {
+        "mmap_write8": mmap_write((addr, value) => { cpu.mmap_write8(addr, value); }),
+        "mmap_write16": mmap_write((addr, value) => { cpu.mmap_write16(addr, value); }),
+        "mmap_write32": mmap_write((addr, value) => { cpu.mmap_write32(addr, value); }),
+        "mmap_write64": mmap_write((addr, value0, value1) => { cpu.mmap_write64(addr, value0, value1); }),
+        "mmap_write128": mmap_write((addr, value0, value1, value2, value3) =>
+        {
             cpu.mmap_write128(addr, value0, value1, value2, value3);
-        },
+        }),
 
         // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
         "ram_load": (page, ptr) =>
             +options.ram_store.load(page, new Uint8Array(wasm_memory.buffer, ptr, 0x1000)),
         "ram_store": (page, ptr) =>
             options.ram_store.store(page, new Uint8Array(wasm_memory.buffer, ptr, 0x1000)),
+        // A store that is filled while the guest runs (options.ram_store.pending and wait):
+        // guest execution waits for a page with its WebAssembly stack suspended
+        "ram_pending": page => +options.ram_store.pending(page),
+        "ram_await": suspending(page =>
+        {
+            if(!waits_for_ram) throw new Error("This host cannot wait for guest memory");
+            return options.ram_store.wait(page);
+        }),
+        "ram_unavailable": page =>
+        {
+            throw new Error("Page " + page + " of guest memory was needed by a device before the store had it");
+        },
 
         "log_from_wasm": function(offset, len) {
             const str = read_sized_string_from_mem(wasm_memory, offset, len);

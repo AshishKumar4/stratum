@@ -285,6 +285,8 @@ export function FloppyController(cpu, fda_image, fdb_image, fdc_config)
     this.io.register_write(fdc_io_base | REG_TDR, this, this.write_reg_tdr);
     this.io.register_write(fdc_io_base | REG_DSR, this, this.write_reg_dsr);
     this.io.register_write(fdc_io_base | REG_FIFO, this, this.write_reg_fifo);
+    // The last byte of a write command takes the data from guest memory (DMA.do_write)
+    this.io.register_write_copying(fdc_io_base | REG_FIFO);
     this.io.register_write(fdc_io_base | REG_CCR, this, this.write_reg_ccr);
 
     dbg_log("floppy controller ready", LOG_FLOPPY);

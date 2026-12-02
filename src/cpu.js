@@ -449,6 +449,34 @@ CPU.prototype.ram_restore_from_store = function(stored_pages)
 };
 
 /**
+ * Take guest RAM from a store that the host still fills: any page may be stored. The store
+ * says which are pending (ram_store.pending) and lets the guest wait for one (ram_store.wait);
+ * the first megabyte has to be there now. The host calls ram_filled when the store is full.
+ */
+CPU.prototype.ram_restore_from_filling_store = function()
+{
+    new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 0x100000 >> 3).fill(0xFF);
+    this.ram_set_filling(true);
+    this.ram_restore();
+    this.jit_clear_all_funcs();
+};
+
+CPU.prototype.ram_filled = function()
+{
+    this.ram_set_filling(false);
+};
+
+/**
+ * The pages that are in the pool: what the guest used of late.
+ *
+ * @return {Uint8Array} One bit per page, valid until the next call
+ */
+CPU.prototype.ram_resident_pages = function()
+{
+    return new Uint8Array(this.wasm_memory.buffer, this.ram_resident_bitmap(), 0x100000 >> 3);
+};
+
+/**
  * One 16-bit word per 64 KiB of video memory: its pages that were written since the bits were
  * last cleared.
  *
@@ -650,6 +678,9 @@ CPU.prototype.wasm_patch = function()
     this.ram_stats = get_import("ram_stats");
     // A host with a memory store calls this when the store has made durable what it was given
     this.ram_writes_synced = get_import("ram_writes_synced");
+    // A host that fills its store while the guest runs says so, and when it has finished
+    this.ram_set_filling = get_import("ram_set_filling");
+    this.ram_resident_bitmap = get_import("ram_resident_bitmap");
     // A host that schedules the cpu itself (options.yield) limits each run of it with this,
     // in instructions plus the extra work that some of them are (see count_work in cpu.rs)
     this.set_main_loop_work = get_import("set_main_loop_work");
@@ -1313,6 +1344,12 @@ CPU.prototype.init = function(settings, device_bus)
 {
     this.ram_store = settings.ram_store;
     this.jit_modules = settings.jit_modules;
+    if(this.ram_store && this.ram_store.wait)
+    {
+        // Guest execution may wait for a page of a store that is still filled: the stack of
+        // the main loop can be suspended, and a call of it returns a promise
+        this.main_loop = WebAssembly["promising"](this.wm.exports["main_loop"]);
+    }
 
     this.create_memory(
         settings.memory_size || 64 * 1024 * 1024,

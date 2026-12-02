@@ -166,8 +166,62 @@ emulator.run();
 emulator.serial0_send("echo again $(md5sum /tmp/blob) $(wc -c < /tmp/blob)\n");
 const again = await line_with("again ");
 
-console.error("%d ms in all", Date.now() - started);
 await emulator.destroy();
 // The checksum of the whole blob: a guest that ran out of memory wrote a shorter one
 const checksum = l => /^[0-9a-f]{32} /.exec(l.slice(l.indexOf(" ") + 1))?.[0] + (l.endsWith(" " + 48 * MB) ? "" : "short");
 if(!checksum(sum) || checksum(sum) !== checksum(again)) fail("the memory of the checkpoint is not what the guest had: " + sum + " / " + again);
+
+// A third continues while its store is still filled (ram_store.pending, wait and filled): it
+// has the first megabyte, gets a page when it asks for one, and the rest after three seconds.
+// The guest waits inside WebAssembly, which needs stack switching
+if(typeof WebAssembly.Suspending === "function")
+{
+    stored = new Map([...checkpoint].filter(([page]) => page < 256));
+    let waits = 0;
+    let filled = false;
+    const all = new Promise(resolve => setTimeout(() =>
+    {
+        for(const [page, bytes] of checkpoint) stored.has(page) || stored.set(page, bytes);
+        filled = true;
+        emulator.v86.cpu.ram_filled();
+        resolve();
+    }, 3000));
+    emulator = new V86({
+        ...options(),
+        autostart: false,
+        ram_store: {
+            ...options().ram_store,
+            pending: page => checkpoint.has(page) && !stored.has(page),
+            wait: page => new Promise(resolve => setTimeout(() =>
+            {
+                waits++;
+                stored.set(page, checkpoint.get(page));
+                resolve();
+            }, 1)),
+            filled: () => filled ? null : all,
+        },
+    });
+    await new Promise(resolve => emulator.add_listener("emulator-loaded", resolve));
+    await emulator.restore_state(state);
+    emulator.v86.cpu.ram_restore_from_filling_store();
+    emulator.v86.cpu.video_memory_restore((chunk, into) =>
+    {
+        const bytes = video.get(chunk);
+        if(bytes) into.set(bytes);
+        return !!bytes;
+    });
+    listen(emulator);
+    emulator.run();
+    emulator.serial0_send("echo third $(md5sum /tmp/blob) $(wc -c < /tmp/blob)\n");
+    const third = await line_with("third ");
+    await all;
+    await emulator.destroy();
+    console.error("While the store was filled, the guest waited for %d pages", waits);
+    if(waits === 0) fail("the guest never waited for a page");
+    if(checksum(sum) !== checksum(third)) fail("the memory that came while the guest ran is not what it had: " + sum + " / " + third);
+}
+else
+{
+    console.error("Skipped: a guest that runs while its store is filled (no WebAssembly.Suspending here)");
+}
+console.error("%d ms in all", Date.now() - started);

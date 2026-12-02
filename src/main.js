@@ -53,7 +53,10 @@ v86.prototype.do_tick = function()
     this.idle = false;
     const t = this.cpu.main_loop();
 
-    this.next_tick(t);
+    // A host that fills its memory store while the guest runs gets a promise: the cpu may
+    // have waited for a page (see ram_await in starter.js)
+    if(typeof t === "number") this.next_tick(t);
+    else return t.then(t => this.next_tick(t));
 };
 
 v86.prototype.next_tick = function(t)
@@ -67,7 +70,7 @@ v86.prototype.yield_callback = function(tick)
 {
     if(tick === this.tick_counter)
     {
-        this.do_tick();
+        return this.do_tick();
     }
 };
 
