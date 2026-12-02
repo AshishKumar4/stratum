@@ -152,12 +152,15 @@ export function AHCIController(cpu, disks)
         },
         addr => this.read32(offset(addr)),
         (addr, value) => this.write32(offset(addr), value),
-        // Commands that are issued read their tables in guest memory, and copy their data
+        // A write to a register of a port can run the commands that wait (a start of the port,
+        // a command that is issued) and can send the guest a FIS (a reset of the link): those
+        // read their tables in guest memory and copy data
         addr =>
         {
             const port = offset(addr) >= HBA_PORTS && this.ports[offset(addr) - HBA_PORTS >> 7];
-            if(!port || (offset(addr) & HBA_PORT_SIZE - 1 & ~3) !== PORT_CI) return undefined;
-            return (need, value) => port.command_guest_memory(need, value << 8 * (addr & 3));
+            if(!port) return undefined;
+            const issues = (offset(addr) & HBA_PORT_SIZE - 1 & ~3) === PORT_CI;
+            return (need, value) => port.command_guest_memory(need, issues ? value << 8 * (addr & 3) : 0);
         });
 
     cpu.devices.pci.register_device(this);

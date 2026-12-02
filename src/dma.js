@@ -269,7 +269,8 @@ DMA.prototype.update_mask = function(channel, value)
 };
 
 /**
- * The guest memory of a transfer on an 8-bit channel: from its address, at most 64 KiB (see
+ * The guest memory of a transfer on an 8-bit channel: at most 64 KiB from its address, and
+ * from the address that it starts again from when it initializes itself (see
  * IO.register_write_copying).
  *
  * @param {function(number, number):boolean} need
@@ -277,6 +278,7 @@ DMA.prototype.update_mask = function(channel, value)
 DMA.prototype.channel_guest_memory = function(need, channel)
 {
     need(this.address_get_8bit(channel), 0x10000);
+    need(this.channel_pagehi[channel] << 24 | this.channel_page[channel] << 16 | this.channel_addr_init[channel], 0x10000);
 };
 
 // read data, write to memory

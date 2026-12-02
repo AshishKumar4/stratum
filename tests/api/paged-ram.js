@@ -203,7 +203,7 @@ if(typeof WebAssembly.Suspending === "function")
     });
     await new Promise(resolve => emulator.add_listener("emulator-loaded", resolve));
     await emulator.restore_state(state);
-    emulator.v86.cpu.ram_restore_from_filling_store();
+    emulator.v86.cpu.ram_restore_from_store(checkpoint.keys(), true);
     emulator.v86.cpu.video_memory_restore((chunk, into) =>
     {
         const bytes = video.get(chunk);

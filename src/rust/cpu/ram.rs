@@ -53,8 +53,10 @@
 //! - a write that makes a device of the host copy guest memory waits for that
 //!   memory first (`IO.register_write_copying` in io.js, starter.js): the
 //!   device says which, and where it cannot, for the whole store,
-//! - interrupts that such a device raises are delivered by the main loop, not
-//!   inside its call (`handle_irqs_from_device` in cpu.rs).
+//! - interrupts that a device raises are delivered by the main loop, not
+//!   inside the call of the device (`handle_irqs_from_device` in cpu.rs). A
+//!   device of the host may also act while the main loop is suspended, in the
+//!   middle of an instruction: delivery there would change the cpu under it.
 //!
 //! A page that is needed elsewhere all the same ends the guest with an error
 //! of the host (`ram_unavailable`), never with wrong content.
@@ -151,6 +153,8 @@ static mut IN_MAIN_LOOP: bool = false;
 /// The host still fills its store, for a guest that continues from a copy of another: a stored
 /// page may be pending.
 static mut FILLING: bool = false;
+/// The host has finished filling: `FILLING` ends with the next call of the main loop.
+static mut FILLING_ENDS: bool = false;
 /// Depth of device accesses: calls of the host into this module.
 static mut DEVICE_ACCESS: u32 = 0;
 
@@ -455,9 +459,15 @@ pub unsafe fn host_sync_needed() -> bool {
 #[no_mangle]
 pub unsafe fn ram_writes_synced() { WRITES_SINCE_SYNC = 0 }
 
-/// The host fills its store while the guest runs, or has finished (see `fault`).
+/// The host fills its store while the guest runs, or has finished (see `fault`). That it has
+/// finished counts from the next call of the main loop: the call that is in progress may be
+/// suspended in the middle of an instruction, and everything that is deferred for a store that
+/// is filled stays deferred until that call has returned (`handle_irqs_from_device` in cpu.rs).
 #[no_mangle]
-pub unsafe fn ram_set_filling(filling: bool) { FILLING = filling }
+pub unsafe fn ram_set_filling(filling: bool) {
+    FILLING |= filling;
+    FILLING_ENDS = !filling;
+}
 
 pub unsafe fn filling() -> bool { FILLING }
 
@@ -471,7 +481,13 @@ pub unsafe fn safe_point() {
     }
 }
 
-pub unsafe fn set_in_main_loop(in_main_loop: bool) { IN_MAIN_LOOP = in_main_loop }
+pub unsafe fn set_in_main_loop(in_main_loop: bool) {
+    IN_MAIN_LOOP = in_main_loop;
+    if in_main_loop && FILLING_ENDS {
+        FILLING = false;
+        FILLING_ENDS = false;
+    }
+}
 
 /// Abandon the current instruction because `host()` had no frame. The caller
 /// returns `Err(())`; the instruction runs again after the next safe point.

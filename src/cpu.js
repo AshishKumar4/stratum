@@ -435,8 +435,11 @@ CPU.prototype.ram_save_low = function(store)
  * them (the first megabyte now), every other page reads as zero.
  *
  * @param {Iterable<number>} stored_pages
+ * @param {boolean=} filling The host still fills the store: it says which of the listed pages
+ *     are pending (ram_store.pending) and lets the guest wait for one (ram_store.wait). The
+ *     first megabyte has to be there now. The host calls ram_filled when the store is full.
  */
-CPU.prototype.ram_restore_from_store = function(stored_pages)
+CPU.prototype.ram_restore_from_store = function(stored_pages, filling)
 {
     const bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 0x100000 >> 3);
     bitmap.fill(0);
@@ -444,19 +447,7 @@ CPU.prototype.ram_restore_from_store = function(stored_pages)
     {
         bitmap[page >> 3] |= 1 << (page & 7);
     }
-    this.ram_restore();
-    this.jit_clear_all_funcs();
-};
-
-/**
- * Take guest RAM from a store that the host still fills: any page may be stored. The store
- * says which are pending (ram_store.pending) and lets the guest wait for one (ram_store.wait);
- * the first megabyte has to be there now. The host calls ram_filled when the store is full.
- */
-CPU.prototype.ram_restore_from_filling_store = function()
-{
-    new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 0x100000 >> 3).fill(0xFF);
-    this.ram_set_filling(true);
+    if(filling) this.ram_set_filling(true);
     this.ram_restore();
     this.jit_clear_all_funcs();
 };
