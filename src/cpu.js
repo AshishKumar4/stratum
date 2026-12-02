@@ -467,6 +467,42 @@ CPU.prototype.ram_filled = function()
 };
 
 /**
+ * For a store that is still filled: wait for the guest memory that a write to a device makes
+ * the device copy (see IO.register_write_copying).
+ *
+ * @param {boolean|function(function(number, number):boolean, number)} copies
+ * @param {number} value What is written
+ * @return {Promise|null} Resolves when more of it is there, null when all of it is
+ */
+CPU.prototype.guest_memory_pending = function(copies, value)
+{
+    const store = this.ram_store;
+    const filled = store.filled();
+    if(!filled || copies === true)
+    {
+        return filled;
+    }
+
+    const pages = new Set();
+    copies((addr, length) =>
+    {
+        const first = addr >>> 12;
+        const last = Math.min((addr >>> 0) + length - 1, 0xFFFFFFFF) >>> 12;
+        let present = true;
+        for(let page = first; page <= last; page++)
+        {
+            if(store.pending(page))
+            {
+                pages.add(page);
+                present = false;
+            }
+        }
+        return present;
+    }, value);
+    return pages.size ? Promise.all(Array.from(pages, page => store.wait(page))) : null;
+};
+
+/**
  * The pages that are in the pool: what the guest used of late.
  *
  * @return {Uint8Array} One bit per page, valid until the next call

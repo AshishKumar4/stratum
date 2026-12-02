@@ -289,8 +289,8 @@ IO.prototype.mmap_write32_shim = function(addr, value)
  * @param {*=} write_func32
  */
 /**
- * @param {function(number):boolean=} copies_guest_memory Whether a write to the address makes
- *     the device read or write guest memory at once (see register_write_copying)
+ * @param {function(number)=} copies_guest_memory What a write to the address makes the device
+ *     copy of guest memory: undefined, true, or a function (see register_write_copying)
  */
 IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_func32, write_func32, copies_guest_memory)
 {
@@ -321,21 +321,30 @@ IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_
 
 
 /**
- * A write to this port makes its device read or write guest memory at once: a command that
- * takes its data from there, not one whose data comes later. A host that fills its memory
- * store while the guest runs holds such a write until the store is full (see starter.js); the
+ * A write to this port makes its device read or write guest memory: at once, or when the work
+ * that the write starts is done. A host that fills its memory store while the guest runs holds
+ * such a write until the store has that memory (CPU.guest_memory_pending, starter.js); the
  * device could not wait for a page in the middle of its work.
+ *
+ * @param {function(function(number, number):boolean, number)=} memory Names the memory, for
+ *     the value that is written: it calls its first argument with the address and the length
+ *     of each piece, and gets false where the store does not have the piece yet, so that it
+ *     does not read what the piece names in turn. Without it, the write waits for the whole
+ *     store.
  */
-IO.prototype.register_write_copying = function(port_addr)
+IO.prototype.register_write_copying = function(port_addr, memory)
 {
-    this.ports[port_addr].copies_guest_memory = true;
+    this.ports[port_addr].copies_guest_memory = memory || true;
 };
 
-/** A write to this address makes its device read or write guest memory at once. */
+/**
+ * What a write to this address copies of guest memory: nothing (undefined), or as
+ * register_write_copying takes it.
+ */
 IO.prototype.mmap_copies_guest_memory = function(addr)
 {
     const copies = this.mmap_copying.get(addr >>> MMAP_BLOCK_BITS);
-    return copies !== undefined && copies(addr);
+    return copies && copies(addr);
 };
 
 IO.prototype.port_write8 = function(port_addr, data)

@@ -77,20 +77,21 @@ export function V86(options)
     const wasm_table = new WebAssembly.Table({ element: "anyfunc", initial: WASM_TABLE_SIZE + WASM_TABLE_OFFSET });
 
     // A host that fills its memory store while the guest runs (options.ram_store.wait): guest
-    // execution waits for a page, and for the whole store before a write that makes a device
-    // copy guest memory (IO.register_write_copying), with its WebAssembly stack suspended
+    // execution waits for a page, and before a write that makes a device copy guest memory
+    // for that memory (IO.register_write_copying), with its WebAssembly stack suspended
     const waits_for_ram = !!(options.ram_store && options.ram_store.wait);
     const suspending = f => waits_for_ram ? new WebAssembly["Suspending"](f) : f;
-    const when_filled = (copies_guest_memory, write) =>
+    const when_ready = (copies, value, write) =>
     {
-        const filled = copies_guest_memory ? options.ram_store.filled() : null;
-        return filled ? filled.then(write) : write();
+        const pending = copies ? cpu.guest_memory_pending(copies, value) : null;
+        // Asked again: what has come may name more
+        return pending ? pending.then(() => when_ready(copies, value, write)) : write();
     };
     const port_write = write => suspending(waits_for_ram ?
-        (addr, value) => when_filled(cpu.io.ports[addr].copies_guest_memory, () => write(addr, value)) :
+        (addr, value) => when_ready(cpu.io.ports[addr].copies_guest_memory, value, () => write(addr, value)) :
         write);
     const mmap_write = write => suspending(waits_for_ram ?
-        (addr, ...value) => when_filled(cpu.io.mmap_copies_guest_memory(addr), () => write(addr, ...value)) :
+        (addr, ...value) => when_ready(cpu.io.mmap_copies_guest_memory(addr), value[0], () => write(addr, ...value)) :
         write);
 
     const wasm_shared_funcs = {

@@ -511,8 +511,11 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
         this.current_interface.write_data_port32(data);
     });
     // The last word of an ATAPI packet runs the command, and one that has its answer at once
-    // copies it to guest memory when the transfer has been started (do_atapi_dma)
-    cpu.io.register_write_copying(this.command_base | ATA_REG_DATA);
+    // copies it to guest memory if the transfer has been started (do_atapi_dma)
+    cpu.io.register_write_copying(this.command_base | ATA_REG_DATA, need =>
+    {
+        if(this.dma_status & 1) this.dma_guest_memory(need);
+    });
 
     cpu.io.register_write(this.command_base | ATA_REG_FEATURES, this, function(data)
     {
@@ -629,8 +632,9 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
         this, this.dma_read_command8, undefined, this.dma_read_command);
     cpu.io.register_write(bus_master_base | BMI_REG_COMMAND,
         this, this.dma_write_command8, undefined, this.dma_write_command);
-    // The start of a transfer copies between the device and guest memory
-    cpu.io.register_write_copying(bus_master_base | BMI_REG_COMMAND);
+    // The start of a transfer copies between the device and guest memory, at once or when
+    // the disk has answered
+    cpu.io.register_write_copying(bus_master_base | BMI_REG_COMMAND, need => this.dma_guest_memory(need));
 
     // read/write Bus Master IDE Status register
     cpu.io.register_read(bus_master_base | BMI_REG_STATUS,
@@ -727,6 +731,29 @@ IDEChannel.prototype.dma_write_command = function(value)
     }
     this.dma_write_command8(value & 0xFF);
     this.dma_write_status(value >> 16 & 0xFF);
+};
+
+/**
+ * The guest memory of a transfer: the table of regions and the regions that it names (see
+ * IO.register_write_copying).
+ *
+ * @param {function(number, number):boolean} need
+ */
+IDEChannel.prototype.dma_guest_memory = function(need)
+{
+    // A table has an end mark. One without ends where 64 KiB of entries do
+    for(let entry = this.prdt_addr, i = 0; i < 0x2000; entry += 8, i++)
+    {
+        if(!need(entry, 8))
+        {
+            return;
+        }
+        need(this.cpu.read32s(entry), this.cpu.read16(entry + 4) || 0x10000);
+        if(this.cpu.read8(entry + 7) & 0x80)
+        {
+            return;
+        }
+    }
 };
 
 IDEChannel.prototype.dma_write_command8 = function(value)

@@ -50,8 +50,9 @@
 //! nothing that the host calls from inside the main loop may touch a page that
 //! can be pending:
 //!
-//! - a write that makes a device of the host copy guest memory waits for the
-//!   whole store first (`IO.register_write_copying` in io.js, starter.js),
+//! - a write that makes a device of the host copy guest memory waits for that
+//!   memory first (`IO.register_write_copying` in io.js, starter.js): the
+//!   device says which, and where it cannot, for the whole store,
 //! - interrupts that such a device raises are delivered by the main loop, not
 //!   inside its call (`handle_irqs_from_device` in cpu.rs).
 //!

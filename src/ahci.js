@@ -152,8 +152,13 @@ export function AHCIController(cpu, disks)
         },
         addr => this.read32(offset(addr)),
         (addr, value) => this.write32(offset(addr), value),
-        // A command reads its tables and its data from guest memory when it is issued
-        addr => offset(addr) >= HBA_PORTS && (offset(addr) & HBA_PORT_SIZE - 1 & ~3) === PORT_CI);
+        // Commands that are issued read their tables in guest memory, and copy their data
+        addr =>
+        {
+            const port = offset(addr) >= HBA_PORTS && this.ports[offset(addr) - HBA_PORTS >> 7];
+            if(!port || (offset(addr) & HBA_PORT_SIZE - 1 & ~3) !== PORT_CI) return undefined;
+            return (need, value) => port.command_guest_memory(need, value << 8 * (addr & 3));
+        });
 
     cpu.devices.pci.register_device(this);
 }
@@ -589,6 +594,33 @@ AHCIPort.prototype.send_pio_setup_fis = function(length)
         this.cpu.write_blob(fis, this.fis_base + RFIS_PIO_SETUP);
     }
     this.interrupt_status |= IS_PSS;
+};
+
+/**
+ * The guest memory of the commands that wait and of those that `issued` adds: the area for
+ * what the port receives, the headers of the commands, their tables and the regions that
+ * those name (see IO.register_write_copying). A command runs when the one before it is done.
+ *
+ * @param {function(number, number):boolean} need
+ * @param {number} issued One bit per command slot
+ */
+AHCIPort.prototype.command_guest_memory = function(need, issued)
+{
+    need(this.fis_base, 0x100);
+    for(let slots = this.command_issue | issued, slot = 0; slot < 32; slot++)
+    {
+        const header_addr = this.command_list_base + slot * 32;
+        if(!(slots >>> slot & 1) || !need(header_addr, 32)) continue;
+
+        const table_addr = this.cpu.read32s(header_addr + 8);
+        const prdt_length = this.cpu.read32s(header_addr) >>> 16;
+        if(!need(table_addr, 0x80 + prdt_length * 16)) continue;
+
+        for(const { addr, length } of this.prdt_entries(table_addr, prdt_length))
+        {
+            need(addr, length);
+        }
+    }
 };
 
 /** Regions of guest memory that a command transfers data to or from */
