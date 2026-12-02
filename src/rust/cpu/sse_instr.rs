@@ -221,7 +221,9 @@ pub unsafe fn psraw_r128(r: i32, shift: u64) {
     let destination = read_xmm128s(r);
     #[cfg(target_feature = "simd128")]
     {
-        let shift_clamped = if shift > 15 { 16 } else { shift as u32 };
+        // i16x8_shr takes the count modulo 16: a count of 16 would shift by nothing. 15 leaves
+        // the sign in every bit, which is what a larger count gives
+        let shift_clamped = if shift > 15 { 15 } else { shift as u32 };
         write_xmm_reg128(r, reg128 { v128: i16x8_shr(destination.v128, shift_clamped) });
         return;
     }
