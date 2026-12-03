@@ -2426,7 +2426,9 @@ fn increase_hotness_and_maybe_compile(
                     wanted
                 });
                 if let (true, false, Some(unit)) = (as_stored, all_blocks, known) {
-                    blocks = Blocks::Stored(unit.blocks);
+                    // A module without a list of blocks is one from before modules left
+                    // blocks out: it holds all that its entry points reach
+                    blocks = if unit.blocks.is_empty() { Blocks::All } else { Blocks::Stored(unit.blocks) };
                 }
             }
 

@@ -3442,6 +3442,13 @@ static mut MAIN_LOOP_WORK: u32 = 0;
 #[no_mangle]
 pub unsafe fn set_main_loop_work(work: u32) { MAIN_LOOP_WORK = work }
 
+/// When the main loop last ran the timers of the devices, and what they said then: the time
+/// until the next of them is due.
+static mut TIMERS_RAN_AT: f64 = 0.0;
+static mut TIMERS_NEXT_IN: f64 = 0.0;
+/// Between two time slices of several cpus, the timers run when this much time has passed, in ms.
+const TIMERS_STEP_MS: f64 = 0.05;
+
 unsafe fn run_main_loop() -> f64 {
     profiler::stat_increment(stat::MAIN_LOOP);
 
@@ -3484,7 +3491,18 @@ unsafe fn run_main_loop() -> f64 {
         }
 
         let now = microtick();
-        let t = js::run_hardware_timers(*acpi_enabled, now);
+        // With several cpus a time slice can be a few instructions long: PAUSE ends it, and a
+        // cpu that waits for a lock runs little else. The timers of the devices are asked
+        // when time has passed for them, not with every slice: that call was the largest
+        // part of what a guest with two cpus cost
+        let t = if multiple_cpus && now >= TIMERS_RAN_AT && now - TIMERS_RAN_AT < TIMERS_STEP_MS {
+            (TIMERS_NEXT_IN - (now - TIMERS_RAN_AT)).max(0.0)
+        }
+        else {
+            TIMERS_RAN_AT = now;
+            TIMERS_NEXT_IN = js::run_hardware_timers(*acpi_enabled, now);
+            TIMERS_NEXT_IN
+        };
         handle_irqs();
         if multiple_cpus {
             // The time slice of this cpu is over (see smp.rs)

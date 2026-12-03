@@ -20,7 +20,7 @@
   "type": "module",
   "scripts": {
     "build:js": "esbuild src/browser/starter.js --bundle --format=iife --global-name=V86Starter --platform=browser --outfile=build/libv86.js --define:DEBUG=false --minify-syntax --external:perf_hooks --external:fs --external:crypto --external:node:crypto --external:\"node:fs/promises\" --external:./capstone-x86.min.js --external:./libwabt.cjs --target=es2020",
-    "build:esm": "esbuild src/browser/starter.js --bundle --format=esm --platform=browser --outfile=build/libv86.mjs --define:DEBUG=false --minify-syntax --external:perf_hooks --external:fs --external:crypto --external:node:crypto --external:\"node:fs/promises\" --external:./capstone-x86.min.js --external:./libwabt.cjs --sourcemap --target=es2020",
+    "build:esm": "node tools/build_esm.mjs",
     "build": "bun run build:js && bun run build:esm",
     "demo": "bun run stratum/demo/server.ts"
   },

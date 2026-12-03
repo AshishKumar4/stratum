@@ -156,14 +156,11 @@ fn set_irq_internal(ioapic: &mut Ioapic, apics: &mut apic::Apics, i: u8) {
 
         ioapic.irq_value |= mask;
 
-        let config = ioapic.ioredtbl_config[i as usize];
-        if config & (IOAPIC_CONFIG_TRIGGER_MODE_LEVEL | IOAPIC_CONFIG_MASKED)
-            == IOAPIC_CONFIG_MASKED
-        {
-            // edge triggered and masked
-            return;
-        }
-
+        // An edge on a masked line is kept and delivered when the guest unmasks the line, as
+        // QEMU does. The chip itself forgets it, but a guest that was written on QEMU counts
+        // on it: a keyboard controller whose first byte was never fetched sends no other, and
+        // AqeousOS, which talks to the keyboard before it routes its interrupt, had a dead
+        // keyboard
         ioapic.irr |= mask;
 
         check_irq(ioapic, apics, i);
