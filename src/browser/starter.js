@@ -153,17 +153,25 @@ export function V86(options)
 
         "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) =>
             cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len),
-        "jit_known_entry_points": (key_low, key_high, out, max) =>
+        // The entry points and the blocks of the module that the host has for a page: how
+        // many of each, the entry points in the high half, and the offsets themselves at
+        // `out` if `max` of them fit there
+        "jit_known_unit": (key_low, key_high, out, max) =>
         {
             const known = options.jit_modules &&
-                options.jit_modules.known_entry_points(key_low >>> 0, key_high >>> 0);
+                options.jit_modules.known_unit(key_low >>> 0, key_high >>> 0);
             if(!known)
             {
                 return 0;
             }
-            const count = Math.min(known.length, max);
-            new Uint16Array(wasm_memory.buffer, out, count).set(known.subarray(0, count));
-            return count;
+            const { entry_points, blocks } = known;
+            if(entry_points.length + blocks.length <= max)
+            {
+                const offsets = new Uint16Array(wasm_memory.buffer, out, entry_points.length + blocks.length);
+                offsets.set(entry_points);
+                offsets.set(blocks, entry_points.length);
+            }
+            return entry_points.length << 16 | blocks.length;
         },
         "jit_clear_func": (wasm_table_index) => cpu.jit_clear_func(wasm_table_index),
         "jit_clear_all_funcs": () => cpu.jit_clear_all_funcs(),

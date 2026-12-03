@@ -47,7 +47,7 @@ mod unsafe_jit {
         pub fn jit_clear_func(wasm_table_index: WasmTableIndex);
         /// Entry points that an earlier run found in a page with this content: write up to
         /// `max` page offsets to `out` and return how many
-        pub fn jit_known_entry_points(key_low: u32, key_high: u32, out: *mut u16, max: u32) -> u32;
+        pub fn jit_known_unit(key_low: u32, key_high: u32, out: *mut u16, max: u32) -> u32;
     }
 }
 
@@ -69,8 +69,8 @@ fn codegen_finalize(
 }
 
 /// What a module was generated from. A host that keeps compiled modules between runs reads
-/// this next to the module: a page with the same key gets the same entry points next time
-/// (jit_known_entry_points) and with them the same module
+/// this next to the module: a page with the same key gets the same entry points and blocks
+/// next time (jit_known_unit) and with them the same module
 #[repr(C)]
 pub struct UnitDescription {
     key_low: u32,
@@ -79,7 +79,10 @@ pub struct UnitDescription {
     /// generated: what a host that had the module would have run as compiled code
     interpreted: u32,
     entry_point_count: u32,
+    block_count: u32,
     entry_points: [u16; 0x1000],
+    /// Where the blocks of the module begin in the page, in rising order
+    blocks: [u16; 0x1000],
 }
 
 static mut UNIT_DESCRIPTION: UnitDescription = UnitDescription {
@@ -87,8 +90,86 @@ static mut UNIT_DESCRIPTION: UnitDescription = UnitDescription {
     key_high: 0,
     interpreted: 0,
     entry_point_count: 0,
+    block_count: 0,
     entry_points: [0; 0x1000],
+    blocks: [0; 0x1000],
 };
+
+/// The entry points and the blocks of the module that the host has for a page, each in rising
+/// order.
+struct KnownUnit {
+    entry_points: Vec<u16>,
+    blocks: Vec<u16>,
+}
+
+fn known_unit(key: u64) -> Option<KnownUnit> {
+    let mut offsets = [0u16; 0x2000];
+    let counts =
+        unsafe { unsafe_jit::jit_known_unit(key as u32, (key >> 32) as u32, offsets.as_mut_ptr(), offsets.len() as u32) };
+    let (entry_points, blocks) = ((counts >> 16) as usize, (counts & 0xFFFF) as usize);
+    if entry_points == 0 || entry_points + blocks > offsets.len() {
+        return None;
+    }
+    let valid = |offsets: &[u16]| -> Vec<u16> {
+        offsets.iter().copied().filter(|&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32)).collect()
+    };
+    Some(KnownUnit {
+        entry_points: valid(&offsets[..entry_points]),
+        blocks: valid(&offsets[entry_points..entry_points + blocks]),
+    })
+}
+
+/// Where in a page the interpreter has begun a block: at the start of a run and after every
+/// jump inside a run. One of 512 bits for an offset, so two offsets can share a bit, and an
+/// offset can count as seen that was not.
+#[derive(Clone, Copy)]
+struct Seen([u64; 8]);
+
+impl Seen {
+    const NONE: Seen = Seen([0; 8]);
+    #[inline(always)]
+    fn mark(&mut self, offset: u16) { self.0[offset as usize >> 6 & 7] |= 1 << (offset & 63) }
+    fn has(&self, offset: u16) -> bool { self.0[offset as usize >> 6 & 7] & 1 << (offset & 63) != 0 }
+    fn add(&mut self, other: Seen) {
+        for (mine, theirs) in self.0.iter_mut().zip(other.0) {
+            *mine |= theirs;
+        }
+    }
+}
+
+/// What the run of the interpreter that is in progress has seen in its page.
+static mut RUN_SEEN: Seen = Seen::NONE;
+
+/// The interpreter goes on at this offset of the page of its run, after a jump.
+#[inline(always)]
+pub unsafe fn mark_block(offset: u32) { (*&raw mut RUN_SEEN).mark(offset as u16) }
+
+/// Which blocks a module holds, beside the ones at its entry points. Code that has not run
+/// when its page is generated is mostly code that does not run: left out, a module is a third
+/// smaller, and a host that holds a fixed amount of modules holds more pages.
+enum Blocks {
+    /// Every block that the entry points reach
+    All,
+    /// The ones that the interpreter has begun, and the ones of the module that the page has
+    Seen,
+    /// The ones of a module that the host has, by their offsets in the page
+    Stored(Vec<u16>),
+}
+
+/// Whether a module of `page` with these blocks holds the block at this address.
+fn holds_block(ctx: &JitState, blocks: &Blocks, page: Page, entry_points: &HashSet<u32>, phys_addr: u32) -> bool {
+    let offset = phys_addr as u16 & 0xFFF;
+    let in_page = Page::page_of(phys_addr);
+    match blocks {
+        Blocks::All => true,
+        Blocks::Stored(offsets) if in_page == page => offsets.binary_search(&offset).is_ok(),
+        _ => {
+            entry_points.contains(&phys_addr)
+                || ctx.entry_points.get(&in_page).map_or(false, |(_, _, seen)| seen.has(offset))
+                || ctx.pages.get(&in_page).map_or(false, |info| info.blocks.binary_search(&offset).is_ok())
+        },
+    }
+}
 
 #[no_mangle]
 pub unsafe fn jit_unit_description() -> u32 { &raw mut UNIT_DESCRIPTION as u32 }
@@ -108,8 +189,7 @@ fn unit_key(page: Page, state_flags: CachedStateFlags, cs_offset: u32) -> u64 {
 }
 
 fn host_knows_unit(key: u64) -> bool {
-    let mut entry_point = [0u16; 1];
-    unsafe { unsafe_jit::jit_known_entry_points(key as u32, (key >> 32) as u32, entry_point.as_mut_ptr(), 1) != 0 }
+    unsafe { unsafe_jit::jit_known_unit(key as u32, (key >> 32) as u32, std::ptr::null_mut(), 0) != 0 }
 }
 
 pub fn jit_clear_func(wasm_table_index: WasmTableIndex) {
@@ -177,6 +257,8 @@ struct PageInfo {
     wasm_table_index: WasmTableIndex,
     hidden_wasm_table_indices: Vec<WasmTableIndex>,
     entry_points: Vec<(u16, u16)>,
+    /// Where the blocks of the module begin in the page, in rising order
+    blocks: Vec<u16>,
     state_flags: CachedStateFlags,
 }
 
@@ -189,9 +271,9 @@ struct JitState {
     wasm_builder: WasmBuilder,
 
     // For each page with code that was interpreted: the instructions interpreted in it since
-    // it was last generated, and its entry points, each with the instructions that were ever
-    // interpreted from it (see HOT_ENTRY_SHARE)
-    entry_points: FastMap<Page, (u32, FastMap<u16, u32>)>,
+    // it was last generated, its entry points, each with the instructions that were ever
+    // interpreted from it (see HOT_ENTRY_SHARE), and where its blocks began
+    entry_points: FastMap<Page, (u32, FastMap<u16, u32>, Seen)>,
     pages: FastMap<Page, PageInfo>,
     wasm_table_index_free_list: Vec<WasmTableIndex>,
     compiling: Option<(WasmTableIndex, CompilingPageState)>,
@@ -437,6 +519,7 @@ pub fn jit_find_cache_entry(phys_address: u32, state_flags: CachedStateFlags) ->
             state_flags: s,
             entry_points,
             hidden_wasm_table_indices: _,
+            blocks: _,
         }) => {
             if *s == state_flags {
                 let page_offset = phys_address as u16 & 0xFFF;
@@ -493,9 +576,19 @@ fn jit_find_basic_blocks(
     ctx: &mut JitState,
     entry_points: Vec<i32>,
     cpu: CpuContext,
+    page: Page,
+    blocks: &Blocks,
 ) -> Vec<BasicBlock> {
+    // A jump or a fall into a block that the module does not hold leaves the module
+    let entry_addresses: HashSet<u32> = entry_points
+        .iter()
+        .filter_map(|&virt_addr| cpu::translate_address_read_no_side_effects(virt_addr).ok())
+        .collect();
+    let holds = |ctx: &JitState, phys_addr: u32| holds_block(ctx, blocks, page, &entry_addresses, phys_addr);
+
     fn follow_jump(
         virt_target: i32,
+        holds: &dyn Fn(&JitState, u32) -> bool,
         ctx: &mut JitState,
         pages: &mut HashSet<Page>,
         page_blacklist: &mut HashSet<Page>,
@@ -513,6 +606,9 @@ fn jit_find_basic_blocks(
             },
             Ok(t) => t,
         };
+        if !holds(ctx, phys_target) {
+            return None;
+        }
 
         let phys_page = Page::page_of(phys_target);
 
@@ -524,7 +620,7 @@ fn jit_find_basic_blocks(
 
         if !pages.contains(&phys_page) {
             // page seen for the first time, handle entry points
-            if let Some((hotness, entry_points)) = ctx.entry_points.get_mut(&phys_page) {
+            if let Some((hotness, entry_points, _)) = ctx.entry_points.get_mut(&phys_page) {
                 let existing_entry_points = match ctx.pages.get(&phys_page) {
                     Some(PageInfo { entry_points, .. }) => {
                         HashSet::from_iter(entry_points.iter().map(|x| x.0))
@@ -583,6 +679,7 @@ fn jit_find_basic_blocks(
     for virt_addr in entry_points {
         let ok = follow_jump(
             virt_addr,
+            &holds,
             ctx,
             &mut pages,
             &mut page_blacklist,
@@ -672,9 +769,12 @@ fn jit_find_basic_blocks(
                     };
 
                     dbg_assert!(has_next_instruction);
-                    to_visit_stack.push(current_virt_addr);
+                    let falls_through = holds(ctx, current_address);
+                    if falls_through {
+                        to_visit_stack.push(current_virt_addr);
+                    }
 
-                    let next_block_addr = if is_near_end_of_page(current_address) {
+                    let next_block_addr = if !falls_through || is_near_end_of_page(current_address) {
                         None
                     }
                     else {
@@ -685,6 +785,7 @@ fn jit_find_basic_blocks(
                         next_block_addr,
                         next_block_branch_taken_addr: follow_jump(
                             jump_target,
+                            &holds,
                             ctx,
                             &mut pages,
                             &mut page_blacklist,
@@ -715,7 +816,7 @@ fn jit_find_basic_blocks(
                             + (current_virt_addr - cpu.cs_offset as i32 + offset & 0xFFFF)
                     };
 
-                    if has_next_instruction {
+                    if has_next_instruction && holds(ctx, current_address) {
                         // Execution will eventually come back to the next instruction (CALL)
                         marked_as_entry.insert(current_virt_addr);
                         to_visit_stack.push(current_virt_addr);
@@ -724,6 +825,7 @@ fn jit_find_basic_blocks(
                     current_block.ty = BasicBlockType::Normal {
                         next_block_addr: follow_jump(
                             jump_target,
+                            &holds,
                             ctx,
                             &mut pages,
                             &mut page_blacklist,
@@ -745,14 +847,14 @@ fn jit_find_basic_blocks(
                         if !is_near_end_of_page(current_address) {
                             let next_analysis = analysis::analyze_step(&mut cpu);
                             dbg_assert!(Page::page_of(cpu.eip) == Page::page_of(current_address));
-                            if !next_analysis.no_next_instruction {
+                            if !next_analysis.no_next_instruction && holds(ctx, cpu.eip) {
                                 let next_virt_addr = to_visit & !0xFFF | cpu.eip as i32 & 0xFFF;
                                 marked_as_entry.insert(next_virt_addr);
                                 to_visit_stack.push(next_virt_addr);
                             }
                         }
                     }
-                    else if has_next_instruction {
+                    else if has_next_instruction && holds(ctx, current_address) {
                         // block boundary, but execution will eventually come back
                         // to the next instruction. Create a new basic block
                         // starting at the next instruction and register it as an
@@ -869,12 +971,13 @@ pub fn jit_force_generate_unsafe(virt_addr: i32) {
         !is_near_end_of_page(virt_addr as u32),
         "cannot force compile near end of page"
     );
-    jit_increase_hotness_and_maybe_compile(
+    increase_hotness_and_maybe_compile(
         virt_addr,
         cpu::translate_address_read(virt_addr).unwrap(),
         cpu::get_seg_cs() as u32,
         cpu::get_state_flags(),
         JIT_THRESHOLD,
+        true,
     );
     dbg_assert!(get_jit_state().compiling.is_some());
 }
@@ -888,12 +991,13 @@ fn jit_analyze_and_generate(
     state_flags: CachedStateFlags,
     key: u64,
     interpreted: u32,
+    blocks: &Blocks,
 ) {
     let page = Page::page_of(phys_entry_point);
 
     dbg_assert!(ctx.compiling.is_none());
 
-    let (_, entry_points) = match ctx.entry_points.get(&page) {
+    let (_, entry_points, _) = match ctx.entry_points.get(&page) {
         None => return,
         Some(entry_points) => entry_points,
     };
@@ -950,7 +1054,17 @@ fn jit_analyze_and_generate(
         .iter()
         .map(|e| virt_page.to_address() as i32 | *e as i32)
         .collect();
-    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone());
+    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone(), page, blocks);
+    let blocks: Vec<u16> = basic_blocks
+        .iter()
+        .filter(|block| Page::page_of(block.addr) == page)
+        .map(|block| block.addr as u16 & 0xFFF)
+        .collect();
+    dbg_assert!(blocks.is_sorted());
+    unsafe {
+        UNIT_DESCRIPTION.block_count = blocks.len() as u32;
+        UNIT_DESCRIPTION.blocks[..blocks.len()].copy_from_slice(&blocks);
+    }
 
     let mut pages = HashSet::new();
 
@@ -1086,11 +1200,12 @@ fn jit_analyze_and_generate(
             wasm_table_index,
             state_flags,
             entry_points: Vec::new(),
+            blocks: if p == page { blocks.clone() } else { Vec::new() },
             hidden_wasm_table_indices: Vec::new(),
         });
         ctx.entry_points
             .entry(p)
-            .or_insert_with(|| (0, FastMap::default()));
+            .or_insert_with(|| (0, FastMap::default(), Seen::NONE));
     }
     for &(addr, state) in &entries {
         let code = page_info.get_mut(&Page::page_of(addr)).unwrap();
@@ -2173,6 +2288,20 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
 /// host had no module for: what an engine that is loaded with those modules would run compiled.
 static mut UNAVAILABLE_WORK: f64 = 0.0;
 
+/// The instructions that the module at each index of the table has executed since the host
+/// took the count. A host that holds a fixed amount of modules chooses them by that.
+static mut RAN_WORK: [f64; WASM_TABLE_SIZE as usize] = [0.0; WASM_TABLE_SIZE as usize];
+
+#[inline(always)]
+pub unsafe fn add_ran_work(wasm_table_index: u16, instructions: u32) {
+    RAN_WORK[wasm_table_index as usize] += instructions as f64;
+}
+
+#[no_mangle]
+pub unsafe fn jit_take_ran_work(wasm_table_index: u32) -> f64 {
+    std::mem::replace(&mut RAN_WORK[wasm_table_index as usize], 0.0)
+}
+
 #[no_mangle]
 pub unsafe fn get_unavailable_work() -> f64 { UNAVAILABLE_WORK }
 
@@ -2193,6 +2322,19 @@ pub fn jit_increase_hotness_and_maybe_compile(
     state_flags: CachedStateFlags,
     heat: u32,
 ) {
+    increase_hotness_and_maybe_compile(virt_address, phys_address, cs_offset, state_flags, heat, false)
+}
+
+/// `all_blocks`: the module holds all the code that its entry points reach, whether it has
+/// run or not.
+fn increase_hotness_and_maybe_compile(
+    virt_address: i32,
+    phys_address: u32,
+    cs_offset: u32,
+    state_flags: CachedStateFlags,
+    heat: u32,
+    all_blocks: bool,
+) {
     if unsafe { JIT_DISABLED } {
         return;
     }
@@ -2206,15 +2348,21 @@ pub fn jit_increase_hotness_and_maybe_compile(
     }
     let threshold = JIT_THRESHOLD << unavailable.map_or(0, |n| n.min(6));
     let is_new = !ctx.entry_points.contains_key(&page);
-    let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
+    let (hotness, entry_points, seen) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
-        (0, FastMap::default())
+        (0, FastMap::default(), Seen::NONE)
     });
 
+    // The run that ended was in this page
+    unsafe {
+        seen.add(RUN_SEEN);
+        RUN_SEEN = Seen::NONE;
+    }
     if !is_near_end_of_page(phys_address) {
         let from_here = entry_points.entry(phys_address as u16 & 0xFFF).or_insert(0);
         *from_here = from_here.saturating_add(heat);
+        seen.mark(phys_address as u16 & 0xFFF);
     }
 
     *hotness += heat;
@@ -2239,20 +2387,9 @@ pub fn jit_increase_hotness_and_maybe_compile(
             *hotness = 0;
 
             let key = key.unwrap_or_else(|| unit_key(page, state_flags, cs_offset));
-            let mut known = [0u16; 0x1000];
-            let known_count = unsafe {
-                unsafe_jit::jit_known_entry_points(
-                    key as u32,
-                    (key >> 32) as u32,
-                    known.as_mut_ptr(),
-                    known.len() as u32,
-                )
-            };
-            let known: FastSet<u16> = known[..known_count as usize]
-                .iter()
-                .copied()
-                .filter(|&offset| offset < 0x1000 && !is_near_end_of_page(offset as u32))
-                .collect();
+            let known = known_unit(key);
+            let known_entry_points: FastSet<u16> =
+                known.as_ref().map_or(FastSet::default(), |unit| unit.entry_points.iter().copied().collect());
             let coded: FastSet<u16> = ctx
                 .pages
                 .get(&page)
@@ -2262,35 +2399,39 @@ pub fn jit_increase_hotness_and_maybe_compile(
             // has for it (jit_find_basic_blocks takes them from there for every page that it
             // reaches). So the ones that the module is to leave out wait outside meanwhile
             let mut left_out: Vec<(u16, u32)> = Vec::new();
-            if let Some((_, entry_points)) = ctx.entry_points.get_mut(&page) {
-                for &offset in &known {
+            let mut blocks = if all_blocks { Blocks::All } else { Blocks::Seen };
+            if let Some((_, entry_points, _)) = ctx.entry_points.get_mut(&page) {
+                for &offset in &known_entry_points {
                     entry_points.entry(offset).or_insert(0);
                 }
                 let here = phys_address as u16 & 0xFFF;
                 let all: u64 = entry_points.values().map(|&from| from as u64).sum();
                 let hot = |from: u32| from as u64 * HOT_ENTRY_SHARE >= all;
                 // A page without code, of which the host has a module: generated from exactly
-                // the entry points of that module, this is the same module, and the host
-                // finds it. With the entry points that only this run has seen it would be
-                // another one, which no host has, and the page would stay interpreted
-                let as_stored = coded.is_empty() && !known.is_empty();
+                // the entry points and the blocks of that module, this is the same module, and
+                // the host finds it. With what only this run has seen it would be another one,
+                // which no host has, and the page would stay interpreted
+                let as_stored = coded.is_empty() && !known_entry_points.is_empty();
                 entry_points.retain(|offset, from| {
                     let wanted = if as_stored {
-                        known.contains(offset)
+                        known_entry_points.contains(offset)
                     }
                     else {
-                        *offset == here || coded.contains(offset) || known.contains(offset) || hot(*from)
+                        *offset == here || coded.contains(offset) || known_entry_points.contains(offset) || hot(*from)
                     };
                     if !wanted {
                         left_out.push((*offset, *from));
                     }
                     wanted
                 });
+                if let (true, Some(unit)) = (as_stored, known) {
+                    blocks = Blocks::Stored(unit.blocks);
+                }
             }
 
-            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key, interpreted);
+            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, key, interpreted, &blocks);
 
-            if let Some((_, entry_points)) = ctx.entry_points.get_mut(&page) {
+            if let Some((_, entry_points, _)) = ctx.entry_points.get_mut(&page) {
                 entry_points.extend(left_out);
             }
         }
@@ -2357,6 +2498,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
         hidden_wasm_table_indices,
         state_flags: _,
         entry_points: _,
+        blocks: _,
     }) = ctx.pages.remove(&page)
     {
         profiler::stat_increment(stat::INVALIDATE_PAGE_HAD_CODE);

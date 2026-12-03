@@ -621,6 +621,8 @@ CPU.prototype.create_jit_imports = function()
     }
 
     this.jit_imports = jit_imports;
+    // The module of the host at each index of the table of compiled code (JitModules)
+    this.jit_host_modules = [];
 };
 
 CPU.prototype.wasm_patch = function()
@@ -717,6 +719,7 @@ CPU.prototype.wasm_patch = function()
     this.clock_end = get_import("clock_end");
     this.get_interpreted_work = get_import("get_interpreted_work");
     this.get_unavailable_work = get_import("get_unavailable_work");
+    this.jit_take_ran_work = get_import("jit_take_ran_work");
 
     this.svga_allocate_memory = get_import("svga_allocate_memory");
     this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer");
@@ -752,7 +755,35 @@ CPU.prototype.jit_force_generate = function(addr)
 CPU.prototype.jit_clear_func = function(index)
 {
     dbg_assert(index >= 0 && index < WASM_TABLE_SIZE);
+    this.jit_report_ran_work(index);
+    this.jit_host_modules[index] = undefined;
     this.wm.wasm_table.set(index + WASM_TABLE_OFFSET, null);
+};
+
+// Tell the host how many instructions the module at this index has executed since it was
+// last told
+CPU.prototype.jit_report_ran_work = function(index)
+{
+    const module = this.jit_host_modules[index];
+    if(module)
+    {
+        const instructions = this.jit_take_ran_work(index);
+        if(instructions > 0)
+        {
+            this.jit_modules.ran(module, instructions);
+        }
+    }
+};
+
+/**
+ * Tell the host what each of its modules has executed (JitModules.ran).
+ */
+CPU.prototype.jit_report_all_ran_work = function()
+{
+    for(let i = 0; i < WASM_TABLE_SIZE; i++)
+    {
+        this.jit_report_ran_work(i);
+    }
 };
 
 CPU.prototype.jit_clear_all_funcs = function()
@@ -761,6 +792,8 @@ CPU.prototype.jit_clear_all_funcs = function()
 
     for(let i = 0; i < WASM_TABLE_SIZE; i++)
     {
+        this.jit_report_ran_work(i);
+        this.jit_host_modules[i] = undefined;
         table.set(WASM_TABLE_OFFSET + i, null);
     }
 };
@@ -2219,9 +2252,10 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
         // earlier runs generated, compiled when its code was loaded. The same code generates
         // the same module; for one it does not have, the page stays interpreted, and the host
         // may keep the bytes for its next load.
-        const unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 4);
-        const entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 16, unit[3]);
-        const module = this.jit_modules.find(code, unit[0], unit[1], entry_points, unit[2]);
+        const unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 5);
+        const entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 20, unit[3]);
+        const blocks = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 20 + 2 * 0x1000, unit[4]);
+        const module = this.jit_modules.find(code, unit[0], unit[1], { entry_points, blocks }, unit[2]);
 
         if(!module)
         {
@@ -2230,6 +2264,7 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
 
         const f = new WebAssembly.Instance(module, { "e": this.jit_imports }).exports["f"];
         this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f);
+        this.jit_host_modules[wasm_table_index] = module;
         return FINALIZE_DONE;
     }
 

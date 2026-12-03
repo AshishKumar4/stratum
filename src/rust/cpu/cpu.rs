@@ -1910,6 +1910,16 @@ unsafe fn switch_task(selector: i32, error_code: Option<i32>, source: TaskSwitch
 
 pub unsafe fn after_block_boundary() { jit_block_boundary = true; }
 
+/// After a jump that does not end the run of the interpreter: where the run goes on, a block
+/// begins. The JIT leaves blocks that never began out of a module.
+#[inline(always)]
+pub unsafe fn after_jump() {
+    let to = *instruction_pointer as u32;
+    if Page::page_of(to) == Page::page_of(*previous_ip as u32) {
+        jit::mark_block(to & 0xFFF);
+    }
+}
+
 #[no_mangle]
 pub fn track_jit_exit(phys_addr: u32) {
     unsafe {
@@ -3240,6 +3250,7 @@ pub unsafe fn cycle_internal() {
         {
             in_jit = false;
         }
+        jit::add_ran_work(wasm_table_index, *instruction_counter - initial_instruction_counter);
         profiler::stat_increment_by(
             stat::RUN_FROM_CACHE_STEPS,
             (*instruction_counter - initial_instruction_counter) as u64,

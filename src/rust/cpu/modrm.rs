@@ -34,36 +34,6 @@ pub unsafe fn resolve_modrm16(modrm_byte: i32) -> OrPageFault<i32> {
     }
 }
 
-pub unsafe fn resolve_modrm32_(modrm_byte: i32) -> OrPageFault<i32> {
-    let r = (modrm_byte & 7) as u8;
-    dbg_assert!(modrm_byte < 192);
-    Ok(if r as i32 == 4 {
-        if modrm_byte < 64 {
-            resolve_sib(false)?
-        }
-        else {
-            resolve_sib(true)? + if modrm_byte < 128 { read_imm8s()? } else { read_imm32s()? }
-        }
-    }
-    else if r as i32 == 5 {
-        if modrm_byte < 64 {
-            get_seg_prefix_ds(read_imm32s()?)?
-        }
-        else {
-            get_seg_prefix_ss(
-                read_reg32(EBP) + if modrm_byte < 128 { read_imm8s()? } else { read_imm32s()? },
-            )?
-        }
-    }
-    else if modrm_byte < 64 {
-        get_seg_prefix_ds(read_reg32(r as i32))?
-    }
-    else {
-        get_seg_prefix_ds(
-            read_reg32(r as i32) + if modrm_byte < 128 { read_imm8s()? } else { read_imm32s()? },
-        )?
-    })
-}
 unsafe fn resolve_sib(with_imm: bool) -> OrPageFault<i32> {
     let sib_byte = read_imm8()?;
     let r = sib_byte & 7;
@@ -99,35 +69,28 @@ unsafe fn resolve_sib(with_imm: bool) -> OrPageFault<i32> {
     Ok(get_seg_prefix(seg)? + base + offset)
 }
 
+/// The address of a memory operand of an instruction with 32-bit addresses. Without a jump
+/// table: where the interpreter runs, code is cold and the processor does not predict where
+/// such a jump goes.
 pub unsafe fn resolve_modrm32(modrm_byte: i32) -> OrPageFault<i32> {
-    match modrm_byte & !0o070 {
-        0o000 => get_seg_prefix_ds(read_reg32(EAX)),
-        0o100 => get_seg_prefix_ds(read_reg32(EAX) + read_imm8s()?),
-        0o200 => get_seg_prefix_ds(read_reg32(EAX) + read_imm32s()?),
-        0o001 => get_seg_prefix_ds(read_reg32(ECX)),
-        0o101 => get_seg_prefix_ds(read_reg32(ECX) + read_imm8s()?),
-        0o201 => get_seg_prefix_ds(read_reg32(ECX) + read_imm32s()?),
-        0o002 => get_seg_prefix_ds(read_reg32(EDX)),
-        0o102 => get_seg_prefix_ds(read_reg32(EDX) + read_imm8s()?),
-        0o202 => get_seg_prefix_ds(read_reg32(EDX) + read_imm32s()?),
-        0o003 => get_seg_prefix_ds(read_reg32(EBX)),
-        0o103 => get_seg_prefix_ds(read_reg32(EBX) + read_imm8s()?),
-        0o203 => get_seg_prefix_ds(read_reg32(EBX) + read_imm32s()?),
-        0o004 => resolve_sib(false),
-        0o104 => Ok(resolve_sib(true)? + read_imm8s()?),
-        0o204 => Ok(resolve_sib(true)? + read_imm32s()?),
-        0o005 => get_seg_prefix_ds(read_imm32s()?),
-        0o105 => get_seg_prefix_ss(read_reg32(EBP) + read_imm8s()?),
-        0o205 => get_seg_prefix_ss(read_reg32(EBP) + read_imm32s()?),
-        0o006 => get_seg_prefix_ds(read_reg32(ESI)),
-        0o106 => get_seg_prefix_ds(read_reg32(ESI) + read_imm8s()?),
-        0o206 => get_seg_prefix_ds(read_reg32(ESI) + read_imm32s()?),
-        0o007 => get_seg_prefix_ds(read_reg32(EDI)),
-        0o107 => get_seg_prefix_ds(read_reg32(EDI) + read_imm8s()?),
-        0o207 => get_seg_prefix_ds(read_reg32(EDI) + read_imm32s()?),
-        _ => {
-            dbg_assert!(false);
-            std::hint::unreachable_unchecked()
-        },
+    dbg_assert!(modrm_byte < 0xC0);
+    let rm = modrm_byte & 7;
+    let mode = modrm_byte >> 6;
+    if rm == 4 {
+        let base = resolve_sib(mode != 0)?;
+        return Ok(match mode {
+            0 => base,
+            1 => base + read_imm8s()?,
+            _ => base + read_imm32s()?,
+        });
     }
+    if modrm_byte & 0o307 == 0o005 {
+        return get_seg_prefix_ds(read_imm32s()?);
+    }
+    let displacement = match mode {
+        0 => 0,
+        1 => read_imm8s()?,
+        _ => read_imm32s()?,
+    };
+    Ok(get_seg_prefix(if rm == EBP { SS } else { DS })? + read_reg32(rm) + displacement)
 }

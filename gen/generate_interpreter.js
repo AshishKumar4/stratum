@@ -234,7 +234,8 @@ function gen_instruction_body_after_fixed_g(encoding, size)
     const instruction_postfix =
         (encoding.block_boundary && !encoding.no_block_boundary_in_interpreted) ||
         (!encoding.custom && encoding.e) ?
-        ["after_block_boundary();"] : [];
+        ["after_block_boundary();"] :
+        encoding.no_block_boundary_in_interpreted ? ["after_jump();"] : [];
 
     if(encoding.task_switch_test || encoding.sse)
     {
@@ -412,7 +413,7 @@ function gen_table()
         const code = [
             "#![cfg_attr(rustfmt, rustfmt_skip)]",
 
-            "use crate::cpu::cpu::{after_block_boundary, modrm_resolve};",
+            "use crate::cpu::cpu::{after_block_boundary, after_jump, modrm_resolve};",
             "use crate::cpu::cpu::{read_imm8, read_imm8s, read_imm16, read_imm32s, read_moffs};",
             "use crate::cpu::cpu::{task_switch_test, trigger_ud};",
             "use crate::cpu::instructions;",
@@ -476,7 +477,7 @@ function gen_table()
         const code = [
             "#![cfg_attr(rustfmt, rustfmt_skip)]",
 
-            "use crate::cpu::cpu::{after_block_boundary, modrm_resolve};",
+            "use crate::cpu::cpu::{after_block_boundary, after_jump, modrm_resolve};",
             "use crate::cpu::cpu::{read_imm8, read_imm16, read_imm32s};",
             "use crate::cpu::cpu::{task_switch_test, task_switch_test_mmx, trigger_ud};",
             "use crate::cpu::instructions_0f;",
