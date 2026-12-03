@@ -70,7 +70,8 @@ fn codegen_finalize(
 
 /// What a module was generated from. A host that keeps compiled modules between runs reads
 /// this next to the module: a page with the same key gets the same entry points and blocks
-/// next time (jit_known_unit) and with them the same module
+/// next time (jit_known_unit) and with them the same module. It describes one page: such a
+/// host leaves MAX_PAGES at 1
 #[repr(C)]
 pub struct UnitDescription {
     key_low: u32,
@@ -2424,7 +2425,7 @@ fn increase_hotness_and_maybe_compile(
                     }
                     wanted
                 });
-                if let (true, Some(unit)) = (as_stored, known) {
+                if let (true, false, Some(unit)) = (as_stored, all_blocks, known) {
                     blocks = Blocks::Stored(unit.blocks);
                 }
             }

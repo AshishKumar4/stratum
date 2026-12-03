@@ -2264,6 +2264,9 @@ CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, 
 
         const f = new WebAssembly.Instance(module, { "e": this.jit_imports }).exports["f"];
         this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f);
+        // A module that wrote to its own page was taken from this index while it ran, and
+        // what it executed in that run was counted after: it is not this module's
+        this.jit_take_ran_work(wasm_table_index);
         this.jit_host_modules[wasm_table_index] = module;
         return FINALIZE_DONE;
     }
