@@ -2159,6 +2159,8 @@ CPU.prototype.load_bios = function()
         function(addr, value)
         {
             addr &= 0xFFFFF;
+            // A write here is a write to the first megabyte, where code may have run
+            this.jit_dirty_cache(addr, addr + 1);
             this.mem8[addr] = value;
         }.bind(this));
 };
